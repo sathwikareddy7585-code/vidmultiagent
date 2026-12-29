@@ -1,5 +1,6 @@
 export type ViewKey =
   | 'overview'
+  | 'activation'
   | 'company'
   | 'org_chart'
   | 'departments'
@@ -328,4 +329,69 @@ export interface OverviewData {
   }>;
   recentActivities: ActivityLog[];
   pendingApprovalsList: Approval[];
+}
+
+export interface Phase2Limits {
+  maxChainHops: number;
+  maxAgentTimeoutMs: number;
+  maxRevisions: number;
+  maxDynamicEmployeesPerCall: number;
+}
+
+export interface ChainStepRecord {
+  hop: number;
+  stage:
+    | 'founder_directive'
+    | 'ceo_delegation'
+    | 'department_head_breakdown'
+    | 'team_lead_assignment'
+    | 'employee_execution'
+    | 'team_lead_review'
+    | 'employee_revision'
+    | 'department_report'
+    | 'ceo_synthesis';
+  actorName: string;
+  actorRole: string;
+  targetName: string;
+  summary: string;
+  outputPreview: string;
+  status: 'completed' | 'failed';
+  durationMs: number;
+  retryCount: number;
+  communicationId?: number;
+  executionId?: number;
+  verdict?: string;
+  isRealGemini: boolean;
+}
+
+export interface ChainRunTrace {
+  companyId: number;
+  directive: string;
+  status: 'completed' | 'failed' | 'paused';
+  department: { id: number; name: string; code: string };
+  participants: {
+    ceo: string;
+    head: string;
+    lead: string;
+    employee: string;
+  };
+  taskId: number | null;
+  taskStatus: string | null;
+  reviewVerdict: string | null;
+  revisionCount: number;
+  reportId: number | null;
+  approvalId: number | null;
+  totalDurationMs: number;
+  steps: ChainStepRecord[];
+  errorMessage?: string;
+}
+
+export interface WorkflowLimitsSnapshot {
+  limits: Phase2Limits;
+  departmentCount: number;
+  standardDepartmentTarget: number;
+  missingStandardDepartments: Array<{ name: string; code: string; slug: string }>;
+  agentCount: number;
+  busyAgentCount: number;
+  recentExecutions: AgentExecution[];
 }

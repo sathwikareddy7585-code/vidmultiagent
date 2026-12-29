@@ -8,6 +8,7 @@ import {
   Code2,
   DollarSign,
   FolderKanban,
+  GitBranch,
   HeadphonesIcon,
   LayoutDashboard,
   Megaphone,
@@ -29,6 +30,7 @@ import type { Company, UserProfile, ViewKey } from './types.ts';
 import { AuthLanding } from './components/AuthLanding.tsx';
 import { CompanyOnboarding } from './components/CompanyOnboarding.tsx';
 import { OverviewView } from './components/views/OverviewView.tsx';
+import { ActivationView } from './components/views/ActivationView.tsx';
 import { MyCompanyView } from './components/views/MyCompanyView.tsx';
 import { OrgChartView } from './components/views/OrgChartView.tsx';
 import { DepartmentsView } from './components/views/DepartmentsView.tsx';
@@ -49,6 +51,7 @@ import { SettingsView } from './components/views/SettingsView.tsx';
 
 const NAV_ITEMS: Array<{ key: ViewKey; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { key: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { key: 'activation', label: 'AI Activation', icon: GitBranch },
   { key: 'company', label: 'My Company', icon: Building2 },
   { key: 'org_chart', label: 'Organization Chart', icon: Network },
   { key: 'departments', label: 'Departments', icon: FolderKanban },
@@ -361,10 +364,17 @@ export default function App() {
               refreshKey={refreshKey}
             />
           )}
+          {view === 'activation' && (
+            <ActivationView
+              company={activeCompany}
+              refreshKey={refreshKey}
+              onNavigate={setView}
+            />
+          )}
           {view === 'company' && (
             <MyCompanyView company={activeCompany} onCompanyChange={handleCompanyUpdate} />
           )}
-          {view === 'org_chart' && <OrgChartView company={activeCompany} />}
+          {view === 'org_chart' && <OrgChartView company={activeCompany} refreshKey={refreshKey} />}
           {view === 'departments' && <DepartmentsView company={activeCompany} />}
           {view === 'employees' && <EmployeesView company={activeCompany} />}
           {view === 'meetings' && <MeetingsView company={activeCompany} refreshKey={refreshKey} />}

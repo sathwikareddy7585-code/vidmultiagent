@@ -44,6 +44,14 @@ import {
   summarizeMeeting,
 } from './src/server/orchestrator.ts';
 import { broadcastCompanyEvent, setupWebSocketServer } from './src/server/ws.ts';
+import { DEPARTMENT_BLUEPRINTS } from './src/server/blueprints.ts';
+import {
+  PHASE2_LIMITS,
+  ensureDepartmentCoverage,
+  generateSpecializedEmployees,
+  reviewTaskByTeamLead,
+  runChainOfCommandWorkflow,
+} from './src/server/phase2Orchestrator.ts';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -193,7 +201,12 @@ app.post('/api/companies', requireAuth, async (req: AuthRequest, res) => {
       })
       .returning();
 
-    await provisionOrganization(created.id, d.includeDemoData ?? true);
+    try {
+      await provisionOrganization(created.id, d.includeDemoData ?? true);
+    } catch (provisionError) {
+      await db.delete(companies).where(eq(companies.id, created.id)).catch(() => {});
+      throw provisionError;
+    }
     const [updated] = await db.select().from(companies).where(eq(companies.id, created.id)).limit(1);
     res.status(201).json({ company: updated });
   } catch (error) {
@@ -655,6 +668,125 @@ app.post('/api/companies/:companyId/tasks/:taskId/execute', requireAuth, aiLimit
     res.json({ task: updated, result });
   } catch (error) {
     sendError(res, error, 'Task execution failed');
+  }
+});
+
+// ---------- PHASE 2: REAL AI ACTIVATION & CHAIN OF COMMAND ----------
+app.post('/api/companies/:companyId/repair-departments', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const result = await ensureDepartmentCoverage(ctx.company.id);
+    const allDepts = await db.select().from(departments).where(eq(departments.companyId, ctx.company.id));
+    res.json({
+      ...result,
+      departmentCount: allDepts.length,
+    });
+  } catch (error) {
+    sendError(res, error, 'Failed to verify and repair departments');
+  }
+});
+
+app.post('/api/companies/:companyId/agents/generate-team', requireAuth, aiLimiter, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const schema = z.object({
+      departmentId: z.number().int().positive(),
+      count: z.number().int().min(1).max(PHASE2_LIMITS.maxDynamicEmployeesPerCall).optional(),
+      focusArea: z.string().max(400).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid team generation payload' });
+      return;
+    }
+    const result = await generateSpecializedEmployees(
+      ctx.company.id,
+      parsed.data.departmentId,
+      parsed.data.count ?? 2,
+      parsed.data.focusArea,
+    );
+    res.status(201).json(result);
+  } catch (error) {
+    sendError(res, error, 'Failed to generate specialized AI employees');
+  }
+});
+
+app.post('/api/companies/:companyId/tasks/:taskId/review', requireAuth, aiLimiter, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const taskId = parseId(req.params.taskId);
+    if (!taskId) {
+      res.status(400).json({ error: 'Invalid task ID' });
+      return;
+    }
+    const result = await reviewTaskByTeamLead(ctx.company.id, taskId);
+    res.json(result);
+  } catch (error) {
+    sendError(res, error, 'Team Lead review failed');
+  }
+});
+
+app.get('/api/companies/:companyId/workflows/limits', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const [deptRows, recentExecs, agentRows] = await Promise.all([
+      db.select().from(departments).where(eq(departments.companyId, ctx.company.id)),
+      db
+        .select()
+        .from(agentExecutions)
+        .where(eq(agentExecutions.companyId, ctx.company.id))
+        .orderBy(desc(agentExecutions.createdAt))
+        .limit(20),
+      db.select().from(agents).where(eq(agents.companyId, ctx.company.id)),
+    ]);
+
+    const existingSlugs = new Set(deptRows.map((d) => d.slug));
+    const existingCodes = new Set(deptRows.map((d) => d.code));
+    const missingStandardDepartments = DEPARTMENT_BLUEPRINTS
+      .filter((bp) => !existingSlugs.has(bp.slug) && !existingCodes.has(bp.code))
+      .map((bp) => ({ name: bp.name, code: bp.code, slug: bp.slug }));
+
+    res.json({
+      limits: PHASE2_LIMITS,
+      departmentCount: deptRows.length,
+      standardDepartmentTarget: DEPARTMENT_BLUEPRINTS.length,
+      missingStandardDepartments,
+      agentCount: agentRows.length,
+      busyAgentCount: agentRows.filter((a) => a.status === 'busy').length,
+      recentExecutions: recentExecs,
+    });
+  } catch (error) {
+    sendError(res, error, 'Failed to load workflow limits');
+  }
+});
+
+app.post('/api/companies/:companyId/workflows/chain-of-command', requireAuth, aiLimiter, async (req: AuthRequest, res) => {
+  req.setTimeout(240000);
+  res.setTimeout(240000);
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const schema = z.object({
+      directive: z.string().min(10).max(2000),
+      departmentId: z.number().int().positive().nullable().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please provide a directive of at least 10 characters.' });
+      return;
+    }
+    const trace = await runChainOfCommandWorkflow(
+      ctx.company.id,
+      parsed.data.directive,
+      parsed.data.departmentId ?? null,
+    );
+    res.json({ trace });
+  } catch (error) {
+    sendError(res, error, 'Chain-of-command workflow failed');
   }
 });
 
@@ -1422,6 +1554,20 @@ app.get('/api/companies/:companyId/logs', requireAuth, async (req: AuthRequest, 
   } catch (error) {
     sendError(res, error, 'Failed to fetch logs');
   }
+});
+
+// Global JSON error handler for malformed payloads or unexpected middleware errors
+app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (req.path.startsWith('/api')) {
+    console.error('Unhandled API error:', err);
+    const status = typeof (err as { status?: number })?.status === 'number'
+      ? (err as { status: number }).status
+      : 500;
+    const message = err instanceof Error ? err.message : 'Unexpected server error';
+    res.status(status).json({ error: message });
+    return;
+  }
+  next(err);
 });
 
 // ---------- STATIC / VITE ----------

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Play, Plus } from 'lucide-react';
+import { Check, Play, Plus, ShieldCheck } from 'lucide-react';
 import { authFetch } from '../../lib/firebase.ts';
 import type { Agent, Company, Department, Task } from '../../types.ts';
 import {
@@ -22,6 +22,7 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
   const [filter, setFilter] = useState<string>('all');
   const [loading, setLoading] = useState(true);
   const [runningId, setRunningId] = useState<number | null>(null);
+  const [reviewingId, setReviewingId] = useState<number | null>(null);
   const [inspectTask, setInspectTask] = useState<Task | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -87,6 +88,24 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
       setError(err instanceof Error ? err.message : 'Unable to execute task');
     } finally {
       setRunningId(null);
+    }
+  };
+
+  const handleReview = async (taskId: number) => {
+    setReviewingId(taskId);
+    setError(null);
+    try {
+      const res = await authFetch(`/api/companies/${company.id}/tasks/${taskId}/review`, {
+        method: 'POST',
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Team Lead review failed');
+      await load();
+      setInspectTask(json.task);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to review task');
+    } finally {
+      setReviewingId(null);
     }
   };
 
@@ -185,6 +204,17 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
                       <Play className="w-3 h-3" />
                       {runningId === t.id ? 'Running...' : 'Execute AI'}
                     </button>
+                    {t.resultOutput && (
+                      <button
+                        type="button"
+                        disabled={reviewingId === t.id || company.workflowStatus === 'paused'}
+                        onClick={() => handleReview(t.id)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline disabled:opacity-50"
+                      >
+                        <ShieldCheck className="w-3 h-3" />
+                        {reviewingId === t.id ? 'Reviewing...' : 'Team Lead Review'}
+                      </button>
+                    )}
                     {t.status !== 'completed' && (
                       <button
                         type="button"
@@ -222,7 +252,24 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
                 </pre>
               </div>
             )}
-            <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+            {inspectTask.reviewNotes && (
+              <div>
+                <div className="text-xs font-medium text-slate-500 mb-1.5">Team Lead review notes</div>
+                <pre className="whitespace-pre-wrap font-sans text-xs bg-sky-500/5 border border-sky-500/30 rounded p-4 text-slate-800 dark:text-slate-200 max-h-56 overflow-y-auto">
+                  {inspectTask.reviewNotes}
+                </pre>
+              </div>
+            )}
+            <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+              {inspectTask.resultOutput && (
+                <SecondaryButton
+                  disabled={reviewingId === inspectTask.id || company.workflowStatus === 'paused'}
+                  onClick={() => handleReview(inspectTask.id)}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  {reviewingId === inspectTask.id ? 'Reviewing...' : 'Run Team Lead Review'}
+                </SecondaryButton>
+              )}
               <SecondaryButton onClick={() => updateStatus(inspectTask.id, 'rejected')}>Reject</SecondaryButton>
               <PrimaryButton onClick={() => updateStatus(inspectTask.id, 'completed')}>Approve & complete</PrimaryButton>
             </div>
