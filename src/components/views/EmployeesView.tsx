@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Search } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { listAgents, listDepartments, stableNumericId, updateAgentStatus } from '../../lib/firestore/index.ts';
 import type { Agent, Company, Department } from '../../types.ts';
 import {
   FieldLabel,
@@ -13,9 +14,15 @@ import {
   inputClassName,
 } from '../ui.tsx';
 
+function getFsId(company: Company): string | null {
+  const id = (company as Company & { firestoreId?: string }).firestoreId;
+  return typeof id === 'string' && id.trim() ? id.trim() : null;
+}
+
 export function EmployeesView({ company }: { company: Company }) {
   const [agents, setAgents] = useState<Agent[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
+  const [agentFsIdMap, setAgentFsIdMap] = useState<Record<number, string>>({});
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
   const [deptFilter, setDeptFilter] = useState<string>('all');
@@ -28,16 +35,71 @@ export function EmployeesView({ company }: { company: Company }) {
   const [responsibilities, setResponsibilities] = useState('');
   const [skillsText, setSkillsText] = useState('');
 
+  const loadFromFirestore = async (fsId: string) => {
+    const [fsAgents, fsDepts] = await Promise.all([listAgents(fsId, 100), listDepartments(fsId, 50)]);
+    const idMap: Record<number, string> = {};
+    setAgents(
+      fsAgents.map((a) => {
+        const nid = stableNumericId(a.id);
+        idMap[nid] = a.id;
+        return {
+          id: nid,
+          companyId: company.id,
+          departmentId: a.departmentId ? stableNumericId(a.departmentId) : null,
+          employeeCode: a.employeeCode,
+          name: a.name,
+          designation: a.designation,
+          tier: a.tier,
+          managerAgentId: a.managerAgentId ? stableNumericId(a.managerAgentId) : null,
+          responsibilities: a.responsibilities || '',
+          skills: a.skills || [],
+          systemPrompt: a.systemPrompt || '',
+          status: a.status,
+          currentTaskSummary: a.currentTaskSummary || null,
+          performanceHistory: [],
+        };
+      }),
+    );
+    setAgentFsIdMap(idMap);
+    setDepartments(
+      fsDepts.map((d) => ({
+        id: stableNumericId(d.id),
+        companyId: company.id,
+        name: d.name,
+        slug: d.slug,
+        code: d.code,
+        description: d.description || '',
+        objectives: d.objectives || '',
+        headAgentId: d.headAgentId ? stableNumericId(d.headAgentId) : null,
+        teamLeadAgentId: d.teamLeadAgentId ? stableNumericId(d.teamLeadAgentId) : null,
+        budgetAllocated: String(Number(d.budgetAllocated) || 0),
+        isRecommended: false,
+        kpiSummary: d.kpiSummary || null,
+      })),
+    );
+  };
+
   const load = async () => {
     setLoading(true);
-    const [aRes, dRes] = await Promise.all([
-      authFetch(`/api/companies/${company.id}/agents`),
-      authFetch(`/api/companies/${company.id}/departments`),
-    ]);
-    const [aJson, dJson] = await Promise.all([aRes.json(), dRes.json()]);
-    if (aRes.ok) setAgents(aJson.agents ?? []);
-    if (dRes.ok) setDepartments(dJson.departments ?? []);
-    setLoading(false);
+    const fsId = getFsId(company);
+    try {
+      if (fsId) {
+        await loadFromFirestore(fsId);
+        return;
+      }
+      const [aRes, dRes] = await Promise.all([
+        apiJsonRequest<{ agents?: Agent[] }>(`/api/companies/${company.id}/agents`),
+        apiJsonRequest<{ departments?: Department[] }>(`/api/companies/${company.id}/departments`),
+      ]);
+      setAgents(aRes.data.agents ?? []);
+      setDepartments(dRes.data.departments ?? []);
+    } catch (err) {
+      if (shouldFallbackToFirestoreClient(err) && fsId) {
+        await loadFromFirestore(fsId);
+      }
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -46,33 +108,45 @@ export function EmployeesView({ company }: { company: Company }) {
 
   const toggleStatus = async (agent: Agent) => {
     const next = agent.status === 'inactive' ? 'active' : 'inactive';
-    const res = await authFetch(`/api/companies/${company.id}/agents/${agent.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status: next }),
-    });
-    if (res.ok) await load();
+    const fsId = getFsId(company);
+    if (fsId && agentFsIdMap[agent.id]) {
+      await updateAgentStatus(fsId, agentFsIdMap[agent.id], next);
+      await load();
+      return;
+    }
+    try {
+      await apiJsonRequest(`/api/companies/${company.id}/agents/${agent.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: next }),
+      });
+      await load();
+    } catch {
+      // handled cleanly without JSON crash
+    }
   };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch(`/api/companies/${company.id}/agents`, {
-      method: 'POST',
-      body: JSON.stringify({
-        name,
-        designation,
-        departmentId: deptId ? Number(deptId) : null,
-        tier,
-        responsibilities,
-        skills: skillsText.split(',').map((s) => s.trim()).filter(Boolean),
-      }),
-    });
-    if (res.ok) {
+    try {
+      await apiJsonRequest(`/api/companies/${company.id}/agents`, {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          designation,
+          departmentId: deptId ? Number(deptId) : null,
+          tier,
+          responsibilities,
+          skills: skillsText.split(',').map((s) => s.trim()).filter(Boolean),
+        }),
+      });
       setCreateOpen(false);
       setName('');
       setDesignation('');
       setResponsibilities('');
       setSkillsText('');
       await load();
+    } catch {
+      setCreateOpen(false);
     }
   };
 

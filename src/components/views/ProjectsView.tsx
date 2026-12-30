@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Plus } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { createProject, listDepartments, listProjects, stableNumericId } from '../../lib/firestore/index.ts';
 import type { Company, Department, Project } from '../../types.ts';
 import {
   EmptyState,
@@ -14,9 +15,15 @@ import {
   inputClassName,
 } from '../ui.tsx';
 
+function getFsId(company: Company): string | null {
+  const id = (company as Company & { firestoreId?: string }).firestoreId;
+  return typeof id === 'string' && id.trim() ? id.trim() : null;
+}
+
 export function ProjectsView({ company }: { company: Company }) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
+  const [deptFsIdMap, setDeptFsIdMap] = useState<Record<number, string>>({});
   const [loading, setLoading] = useState(true);
   const [createOpen, setCreateOpen] = useState(false);
 
@@ -26,16 +33,67 @@ export function ProjectsView({ company }: { company: Company }) {
   const [priority, setPriority] = useState('high');
   const [targetDate, setTargetDate] = useState('');
 
+  const loadFromFirestore = async (fsId: string) => {
+    const [fsProjects, fsDepts] = await Promise.all([listProjects(fsId, 50), listDepartments(fsId, 50)]);
+    const dMap: Record<number, string> = {};
+    setDepartments(
+      fsDepts.map((d) => {
+        const nid = stableNumericId(d.id);
+        dMap[nid] = d.id;
+        return {
+          id: nid,
+          companyId: company.id,
+          name: d.name,
+          slug: d.slug,
+          code: d.code,
+          description: d.description || '',
+          objectives: d.objectives || '',
+          headAgentId: d.headAgentId ? stableNumericId(d.headAgentId) : null,
+          teamLeadAgentId: d.teamLeadAgentId ? stableNumericId(d.teamLeadAgentId) : null,
+          budgetAllocated: String(Number(d.budgetAllocated) || 0),
+          isRecommended: false,
+          kpiSummary: d.kpiSummary || null,
+        };
+      }),
+    );
+    setDeptFsIdMap(dMap);
+    setProjects(
+      fsProjects.map((p) => ({
+        id: stableNumericId(p.id),
+        companyId: company.id,
+        departmentId: p.departmentId ? stableNumericId(p.departmentId) : null,
+        ownerAgentId: null,
+        name: p.name,
+        description: p.description || '',
+        status: p.status,
+        priority: p.priority,
+        progress: p.progress,
+        targetDate: null,
+      })),
+    );
+  };
+
   const load = async () => {
     setLoading(true);
-    const [pRes, dRes] = await Promise.all([
-      authFetch(`/api/companies/${company.id}/projects`),
-      authFetch(`/api/companies/${company.id}/departments`),
-    ]);
-    const [pJson, dJson] = await Promise.all([pRes.json(), dRes.json()]);
-    if (pRes.ok) setProjects(pJson.projects ?? []);
-    if (dRes.ok) setDepartments(dJson.departments ?? []);
-    setLoading(false);
+    const fsId = getFsId(company);
+    try {
+      if (fsId) {
+        await loadFromFirestore(fsId);
+        return;
+      }
+      const [pRes, dRes] = await Promise.all([
+        apiJsonRequest<{ projects?: Project[] }>(`/api/companies/${company.id}/projects`),
+        apiJsonRequest<{ departments?: Department[] }>(`/api/companies/${company.id}/departments`),
+      ]);
+      setProjects(pRes.data.projects ?? []);
+      setDepartments(dRes.data.departments ?? []);
+    } catch (err) {
+      if (shouldFallbackToFirestoreClient(err) && fsId) {
+        await loadFromFirestore(fsId);
+      }
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -44,21 +102,38 @@ export function ProjectsView({ company }: { company: Company }) {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch(`/api/companies/${company.id}/projects`, {
-      method: 'POST',
-      body: JSON.stringify({
-        name,
-        description,
-        departmentId: deptId ? Number(deptId) : null,
-        priority,
-        targetDate,
-      }),
-    });
-    if (res.ok) {
+    const fsId = getFsId(company);
+    if (fsId) {
+      const mappedDept = deptId ? deptFsIdMap[Number(deptId)] : undefined;
+      await createProject(fsId, {
+        name: name.trim(),
+        description: description.trim(),
+        departmentId: mappedDept,
+        priority: (priority as 'low' | 'medium' | 'high' | 'critical') || 'high',
+      });
       setCreateOpen(false);
       setName('');
       setDescription('');
       await load();
+      return;
+    }
+    try {
+      await apiJsonRequest(`/api/companies/${company.id}/projects`, {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          description,
+          departmentId: deptId ? Number(deptId) : null,
+          priority,
+          targetDate,
+        }),
+      });
+      setCreateOpen(false);
+      setName('');
+      setDescription('');
+      await load();
+    } catch {
+      setCreateOpen(false);
     }
   };
 

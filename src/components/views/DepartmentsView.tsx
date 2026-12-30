@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Plus } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { listAgents, listDepartments, stableNumericId } from '../../lib/firestore/index.ts';
 import type { Agent, Company, Department } from '../../types.ts';
 import {
   FieldLabel,
@@ -12,10 +13,16 @@ import {
   inputClassName,
 } from '../ui.tsx';
 
+function getFsId(company: Company): string | null {
+  const id = (company as Company & { firestoreId?: string }).firestoreId;
+  return typeof id === 'string' && id.trim() ? id.trim() : null;
+}
+
 export function DepartmentsView({ company }: { company: Company }) {
   const [departments, setDepartments] = useState<Department[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [name, setName] = useState('');
   const [code, setCode] = useState('');
@@ -23,16 +30,66 @@ export function DepartmentsView({ company }: { company: Company }) {
   const [objectives, setObjectives] = useState('');
   const [budget, setBudget] = useState('25000');
 
+  const loadFromFirestore = async (fsId: string) => {
+    const [fsDepts, fsAgents] = await Promise.all([listDepartments(fsId, 50), listAgents(fsId, 100)]);
+    const mappedAgents: Agent[] = fsAgents.map((a) => ({
+      id: stableNumericId(a.id),
+      companyId: company.id,
+      departmentId: a.departmentId ? stableNumericId(a.departmentId) : null,
+      employeeCode: a.employeeCode,
+      name: a.name,
+      designation: a.designation,
+      tier: a.tier,
+      managerAgentId: a.managerAgentId ? stableNumericId(a.managerAgentId) : null,
+      responsibilities: a.responsibilities || '',
+      skills: a.skills || [],
+      systemPrompt: a.systemPrompt || '',
+      status: a.status,
+      currentTaskSummary: a.currentTaskSummary || null,
+      performanceHistory: [],
+    }));
+    const mappedDepts: Department[] = fsDepts.map((d) => ({
+      id: stableNumericId(d.id),
+      companyId: company.id,
+      name: d.name,
+      slug: d.slug,
+      code: d.code,
+      description: d.description || '',
+      objectives: d.objectives || '',
+      headAgentId: d.headAgentId ? stableNumericId(d.headAgentId) : null,
+      teamLeadAgentId: d.teamLeadAgentId ? stableNumericId(d.teamLeadAgentId) : null,
+      budgetAllocated: String(Number(d.budgetAllocated) || 0),
+      isRecommended: false,
+      kpiSummary: d.kpiSummary || null,
+    }));
+    setDepartments(mappedDepts);
+    setAgents(mappedAgents);
+  };
+
   const load = async () => {
     setLoading(true);
-    const [dRes, aRes] = await Promise.all([
-      authFetch(`/api/companies/${company.id}/departments`),
-      authFetch(`/api/companies/${company.id}/agents`),
-    ]);
-    const [dJson, aJson] = await Promise.all([dRes.json(), aRes.json()]);
-    if (dRes.ok) setDepartments(dJson.departments ?? []);
-    if (aRes.ok) setAgents(aJson.agents ?? []);
-    setLoading(false);
+    setError(null);
+    const fsId = getFsId(company);
+    try {
+      if (fsId) {
+        await loadFromFirestore(fsId);
+        return;
+      }
+      const [dRes, aRes] = await Promise.all([
+        apiJsonRequest<{ departments?: Department[] }>(`/api/companies/${company.id}/departments`),
+        apiJsonRequest<{ agents?: Agent[] }>(`/api/companies/${company.id}/agents`),
+      ]);
+      setDepartments(dRes.data.departments ?? []);
+      setAgents(aRes.data.agents ?? []);
+    } catch (err) {
+      if (shouldFallbackToFirestoreClient(err) && fsId) {
+        await loadFromFirestore(fsId);
+      } else {
+        setError(err instanceof Error ? err.message : 'Unable to load departments.');
+      }
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -41,23 +98,32 @@ export function DepartmentsView({ company }: { company: Company }) {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch(`/api/companies/${company.id}/departments`, {
-      method: 'POST',
-      body: JSON.stringify({
-        name,
-        code,
-        description,
-        objectives,
-        budgetAllocated: Number(budget) || 0,
-      }),
-    });
-    if (res.ok) {
+    setError(null);
+    try {
+      await apiJsonRequest(`/api/companies/${company.id}/departments`, {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          code,
+          description,
+          objectives,
+          budgetAllocated: Number(budget) || 0,
+        }),
+      });
       setModalOpen(false);
       setName('');
       setCode('');
       setDescription('');
       setObjectives('');
       await load();
+    } catch (err) {
+      setError(
+        shouldFallbackToFirestoreClient(err)
+          ? 'Custom department creation runs via the Express backend. Core 11 departments are already synced in Firestore.'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to create department.',
+      );
     }
   };
 
@@ -75,6 +141,12 @@ export function DepartmentsView({ company }: { company: Company }) {
           </PrimaryButton>
         }
       />
+
+      {error && (
+        <div className="p-3 rounded-md border border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200">
+          {error}
+        </div>
+      )}
 
       <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#101624] overflow-hidden">
         <div className="overflow-x-auto">

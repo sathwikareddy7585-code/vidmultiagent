@@ -1,7 +1,26 @@
 import { useEffect, useState } from 'react';
-import { authFetch } from '../../lib/firebase.ts';
+import { collection, getDocs, limit, query } from 'firebase/firestore';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { db } from '../../lib/firebase.ts';
+import { stableNumericId, type FsAuditLog } from '../../lib/firestore/index.ts';
 import type { ActivityLog, AgentExecution, Company } from '../../types.ts';
 import { LoadingRows, PageHeader, StatusText } from '../ui.tsx';
+
+function getFsId(company: Company): string | null {
+  const id = (company as Company & { firestoreId?: string }).firestoreId;
+  return typeof id === 'string' && id.trim() ? id.trim() : null;
+}
+
+function toIso(ts: unknown): string {
+  if (ts && typeof ts === 'object' && 'toDate' in ts && typeof (ts as { toDate?: unknown }).toDate === 'function') {
+    try {
+      return (ts as { toDate: () => Date }).toDate().toISOString();
+    } catch {
+      return new Date().toISOString();
+    }
+  }
+  return typeof ts === 'string' && ts ? ts : new Date().toISOString();
+}
 
 export function ActivityLogsView({ company }: { company: Company }) {
   const [tab, setTab] = useState<'activity' | 'executions'>('activity');
@@ -10,15 +29,46 @@ export function ActivityLogsView({ company }: { company: Company }) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    const loadFromFirestore = async (fsId: string) => {
+      const snap = await getDocs(query(collection(db, `companies/${fsId}/audit_logs`), limit(50)));
+      setLogs(
+        snap.docs.map((d) => {
+          const l = d.data() as FsAuditLog;
+          return {
+            id: stableNumericId(l.id),
+            actorType: l.actorType,
+            actorName: l.actorName,
+            action: l.action,
+            entityType: l.entityType,
+            details: l.details || '',
+            level: l.level,
+            createdAt: toIso(l.createdAt),
+          };
+        }),
+      );
+      setExecutions([]);
+    };
+
     const load = async () => {
       setLoading(true);
-      const res = await authFetch(`/api/companies/${company.id}/logs`);
-      const json = await res.json();
-      if (res.ok) {
-        setLogs(json.logs ?? []);
-        setExecutions(json.executions ?? []);
+      const fsId = getFsId(company);
+      try {
+        if (fsId) {
+          await loadFromFirestore(fsId);
+          return;
+        }
+        const res = await apiJsonRequest<{ logs?: ActivityLog[]; executions?: AgentExecution[] }>(
+          `/api/companies/${company.id}/logs`,
+        );
+        setLogs(res.data.logs ?? []);
+        setExecutions(res.data.executions ?? []);
+      } catch (err) {
+        if (shouldFallbackToFirestoreClient(err) && fsId) {
+          await loadFromFirestore(fsId);
+        }
+      } finally {
+        setLoading(false);
       }
-      setLoading(false);
     };
     void load();
   }, [company.id]);
