@@ -1,0 +1,87 @@
+# AutoCompany Local-First Docker Compose Stack (Zero API Keys Required)
+#
+# Quick start (Windows PowerShell / macOS / Linux):
+#   1. npm run setup:local       (auto-generates .env.local with secure random internal secrets)
+#   2. docker compose up --build (starts the isolated execution worker)
+#
+# Optional profiles (NOT required by default):
+#   docker compose --profile ollama up --build     # run Ollama inside Docker instead of Windows native
+#   docker compose --profile postgres up --build   # optional local PostgreSQL
+#   docker compose --profile redis up --build      # optional Redis queue
+
+services:
+  execution-worker:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    image: autocompany-execution-worker:local
+    container_name: autocompany-execution-worker
+    restart: unless-stopped
+    env_file:
+      - path: .env.local
+        required: false
+    ports:
+      - "127.0.0.1:4100:4100"
+      - "127.0.0.1:8100-8120:8100-8120"
+    environment:
+      - PORT=4100
+      - EXECUTION_WORKER_TOKEN=${EXECUTION_WORKER_TOKEN:-}
+      - WORKER_WORKSPACE_ROOT=/workspaces
+      - PREVIEW_PUBLIC_BASE_URL=${PREVIEW_PUBLIC_BASE_URL:-http://127.0.0.1}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./workspace:/workspaces
+    cpus: "1.5"
+    mem_limit: "1536m"
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4100/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # Optional containerized Ollama (default recommends native Ollama on Windows for GPU speed)
+  ollama:
+    image: ollama/ollama:latest
+    container_name: autocompany-ollama
+    profiles: ["ollama"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - autocompany_ollama:/root/.ollama
+
+  # Optional PostgreSQL (for production-like local testing)
+  postgres:
+    image: postgres:16-alpine
+    container_name: autocompany-postgres
+    profiles: ["postgres", "production"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      - POSTGRES_DB=${SQL_DB_NAME:-autocompany}
+      - POSTGRES_USER=${SQL_USER:-autocompany}
+      - POSTGRES_PASSWORD=${SQL_PASSWORD:-autocompany_local_dev}
+    volumes:
+      - autocompany_pgdata:/var/lib/postgresql/data
+
+  # Optional Redis (never required before app starts)
+  redis:
+    image: redis:7-alpine
+    container_name: autocompany-redis
+    profiles: ["redis", "production"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - autocompany_redisdata:/data
+
+volumes:
+  autocompany_ollama:
+  autocompany_pgdata:
+  autocompany_redisdata:

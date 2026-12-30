@@ -17,6 +17,7 @@ import {
   Moon,
   Network,
   Plus,
+  Server,
   Settings,
   Sun,
   TrendingUp,
@@ -47,6 +48,7 @@ import { FinanceView } from './components/views/FinanceView.tsx';
 import { SupportView } from './components/views/SupportView.tsx';
 import { ReportsView } from './components/views/ReportsView.tsx';
 import { ActivityLogsView } from './components/views/ActivityLogsView.tsx';
+import { InfraSetupView } from './components/views/InfraSetupView.tsx';
 import { SettingsView } from './components/views/SettingsView.tsx';
 
 const NAV_ITEMS: Array<{ key: ViewKey; label: string; icon: React.ComponentType<{ className?: string }> }> = [
@@ -68,6 +70,7 @@ const NAV_ITEMS: Array<{ key: ViewKey; label: string; icon: React.ComponentType<
   { key: 'support', label: 'Customer Support', icon: HeadphonesIcon },
   { key: 'reports', label: 'Company Reports', icon: BarChart3 },
   { key: 'logs', label: 'Activity Logs', icon: Activity },
+  { key: 'infra_setup', label: 'Native Readiness', icon: Server },
   { key: 'settings', label: 'Settings', icon: Settings },
 ];
 
@@ -381,7 +384,7 @@ export default function App() {
           {view === 'communications' && <CommunicationsView company={activeCompany} refreshKey={refreshKey} />}
           {view === 'tasks' && <TasksView company={activeCompany} refreshKey={refreshKey} />}
           {view === 'projects' && <ProjectsView company={activeCompany} />}
-          {view === 'product_dev' && <ProductDevView company={activeCompany} />}
+          {view === 'product_dev' && <ProductDevView company={activeCompany} refreshKey={refreshKey} />}
           {view === 'sales' && <SalesCrmView company={activeCompany} />}
           {view === 'marketing' && <MarketingView company={activeCompany} />}
           {view === 'hr' && <HrView company={activeCompany} />}
@@ -389,6 +392,7 @@ export default function App() {
           {view === 'support' && <SupportView company={activeCompany} />}
           {view === 'reports' && <ReportsView company={activeCompany} />}
           {view === 'logs' && <ActivityLogsView company={activeCompany} />}
+          {view === 'infra_setup' && <InfraSetupView />}
           {view === 'settings' && (
             <SettingsView
               company={activeCompany}

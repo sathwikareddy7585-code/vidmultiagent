@@ -17,6 +17,7 @@ export type ViewKey =
   | 'support'
   | 'reports'
   | 'logs'
+  | 'infra_setup'
   | 'settings';
 
 export interface UserProfile {
@@ -395,3 +396,285 @@ export interface WorkflowLimitsSnapshot {
   busyAgentCount: number;
   recentExecutions: AgentExecution[];
 }
+
+export interface ExecutionCapabilities {
+  activeMode: 'external_worker' | 'sandboxed_allowlist' | 'unavailable';
+  externalWorkerConfigured: boolean;
+  localSandboxEnabled: boolean;
+  dockerAvailable: boolean;
+  nodeVersion: string | null;
+  npmAvailable: boolean;
+  pythonVersion: string | null;
+  pythonHasPip: boolean;
+  pythonHasFastApi: boolean;
+  pythonHasPytest: boolean;
+  gitVersion: string | null;
+  limitations: string[];
+}
+
+export interface DevProject {
+  id: number;
+  companyId: number;
+  slug: string;
+  name: string;
+  idea: string;
+  requirementsOverride: string | null;
+  techStack: string;
+  status: 'queued' | 'running' | 'paused' | 'awaiting_approval' | 'completed' | 'failed' | 'cancelled';
+  currentStage: string | null;
+  workspaceRelPath: string;
+  executionMode: string;
+  previewUrl: string | null;
+  previewStatus: string;
+  healthStatus: string;
+  maxToolCallsPerStep: number;
+  maxDebugRetries: number;
+  totalToolCalls: number;
+  totalInputChars: number;
+  totalOutputChars: number;
+  estimatedCostUsd: string;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DevWorkflowStep {
+  id: number;
+  devProjectId: number;
+  stageKey: string;
+  title: string;
+  agentName: string;
+  agentRole: string;
+  parallelGroup: number;
+  dependsOnKeys: string[];
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped' | 'awaiting_approval' | 'cancelled';
+  attemptCount: number;
+  maxAttempts: number;
+  inputSummary: string | null;
+  outputSummary: string | null;
+  checkpointJson: Record<string, unknown>;
+  errorMessage: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+}
+
+export interface DevToolCall {
+  id: number;
+  stepId: number | null;
+  agentName: string;
+  toolName: string;
+  argsJson: Record<string, unknown>;
+  resultJson: Record<string, unknown>;
+  status: string;
+  durationMs: number;
+  createdAt: string;
+}
+
+export interface DevFileMeta {
+  id: number;
+  relPath: string;
+  version: number;
+  sizeBytes: number;
+  sha256: string;
+  authorAgent: string;
+  changeSummary: string | null;
+  updatedAt: string;
+}
+
+export interface DevCommandRun {
+  id: number;
+  agentName: string;
+  commandLabel: string;
+  binary: string;
+  argsJson: string[];
+  cwdRel: string;
+  executionMode: string;
+  exitCode: number | null;
+  stdout: string | null;
+  stderr: string | null;
+  durationMs: number;
+  status: string;
+  createdAt: string;
+}
+
+export interface DevTestResult {
+  id: number;
+  runType: string;
+  suiteName: string;
+  status: 'passed' | 'failed' | 'not_run' | 'unavailable';
+  passedCount: number;
+  failedCount: number;
+  output: string | null;
+  createdAt: string;
+}
+
+export interface DevPreviewSession {
+  id: number;
+  status: string;
+  executionMode: string;
+  backendPort: number | null;
+  frontendPort: number | null;
+  previewUrl: string | null;
+  healthEndpoint: string | null;
+  lastHealthStatus: string | null;
+  logs: string | null;
+  createdAt: string;
+}
+
+export interface DevEvent {
+  id: number;
+  eventType: string;
+  agentName: string;
+  stageKey: string | null;
+  summary: string;
+  payloadJson: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface DevApiUsage {
+  id: number;
+  agentName: string;
+  model: string;
+  operation: string;
+  inputChars: number;
+  outputChars: number;
+  durationMs: number;
+  retryCount: number;
+  status: string;
+  errorMessage: string | null;
+  estimatedCostUsd: string;
+  createdAt: string;
+}
+
+export interface DevProjectSnapshot {
+  project: DevProject;
+  steps: DevWorkflowStep[];
+  files: DevFileMeta[];
+  diskFiles: Array<{ relPath: string; sizeBytes: number; isDir: boolean }>;
+  commandRuns: DevCommandRun[];
+  testResults: DevTestResult[];
+  toolCalls: DevToolCall[];
+  previews: DevPreviewSession[];
+  events: DevEvent[];
+  usage: DevApiUsage[];
+  capabilities: ExecutionCapabilities;
+}
+
+export type ServiceHealthState = 'ready' | 'degraded' | 'unavailable' | 'optional_unconfigured';
+
+export interface InfraCheckItem {
+  key: 'ollama' | 'gemini' | 'database' | 'execution_provider' | 'docker' | 'workspace' | 'auth' | 'background_queue';
+  label: string;
+  status: ServiceHealthState;
+  requiredForCore: boolean;
+  requiredForCodeExec: boolean;
+  summary: string;
+  details: string[];
+  resolution: string | null;
+  commandHint?: string;
+}
+
+export interface ExecutionProviderStatus {
+  id: 'local_docker' | 'self_hosted_worker' | 'external_sandbox';
+  label: string;
+  configured: boolean;
+  available: boolean;
+  active: boolean;
+  isolated: boolean;
+  reason: string;
+  setupHint: string;
+  capabilities: {
+    dockerCli: boolean;
+    dockerDaemon: boolean;
+    workerReachable: boolean;
+    pythonFastApi: boolean;
+    pytest: boolean;
+    npmBuild: boolean;
+    livePreview: boolean;
+  };
+}
+
+export interface OllamaModelInfo {
+  name: string;
+  sizeBytes: number;
+  sizeGb: number;
+  modifiedAt: string;
+  parameterSize?: string;
+  family?: string;
+  supportsCoding: boolean;
+  isEmbedding: boolean;
+}
+
+export interface OllamaStatus {
+  installed: boolean;
+  reachable: boolean;
+  baseUrl: string;
+  version: string | null;
+  models: OllamaModelInfo[];
+  selectedModel: string;
+  recommendedModels: string[];
+  error: string | null;
+}
+
+export interface HardwareSummary {
+  platform: string;
+  arch: string;
+  cpuCores: number;
+  totalMemoryGb: number;
+  freeMemoryGb: number;
+  recommendedProfile: 'low_memory' | 'balanced' | 'high_performance';
+  activeProfile: {
+    id: 'low_memory' | 'balanced' | 'high_performance';
+    label: string;
+    maxConcurrentInference: number;
+    maxWorkerConcurrency: number;
+    contextWindow: number;
+    sequentialAgents: boolean;
+    recommendedModels: string[];
+    description: string;
+  };
+}
+
+export interface LocalAiSettings {
+  providerMode: 'auto' | 'ollama' | 'managed_platform';
+  ollamaBaseUrl: string;
+  selectedModel: string;
+  embeddingModel: string;
+  executionProfile: 'auto' | 'low_memory' | 'balanced' | 'high_performance';
+}
+
+export interface InfrastructureReport {
+  checkedAt: string;
+  overallCoreReady: boolean;
+  codeExecutionReady: boolean;
+  isolatedExecutionReady: boolean;
+  requestedProvider: string;
+  activeProviderId: string | null;
+  aiProvider: {
+    mode: 'auto' | 'ollama' | 'managed_platform';
+    active: 'ollama' | 'managed_platform' | 'unavailable';
+    model: string;
+    reason: string;
+    ollamaReachable: boolean;
+    managedAvailable: boolean;
+  };
+  aiSettings: LocalAiSettings;
+  ollama: OllamaStatus;
+  hardware: HardwareSummary;
+  queueStats: { active: number; queued: number };
+  checks: InfraCheckItem[];
+  providers: ExecutionProviderStatus[];
+  envPresence: {
+    geminiApiKey: boolean;
+    databaseUrlOrCloudSql: boolean;
+    executionProvider: string;
+    executionWorkerUrl: boolean;
+    executionWorkerToken: boolean;
+    jwtSecret: boolean;
+    internalServiceSecret: boolean;
+    redisUrl: boolean;
+  };
+}
+
+
+

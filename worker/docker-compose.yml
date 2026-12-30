@@ -1,0 +1,24 @@
+services:
+  execution-worker:
+    build: .
+    image: autocompany-execution-worker:local
+    container_name: autocompany-execution-worker
+    restart: unless-stopped
+    env_file:
+      - path: ../.env.local
+        required: false
+    ports:
+      - "4100:4100"
+      - "8100-8120:8100-8120"
+    environment:
+      - PORT=4100
+      - EXECUTION_WORKER_TOKEN=${EXECUTION_WORKER_TOKEN:-}
+      - WORKER_WORKSPACE_ROOT=/workspaces
+      - PREVIEW_PUBLIC_BASE_URL=${PREVIEW_PUBLIC_BASE_URL:-http://127.0.0.1}
+    volumes:
+      - ../workspace:/workspaces
+    cpus: "1.5"
+    mem_limit: "1536m"
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true

@@ -1,10 +1,69 @@
 import { GoogleGenAI } from '@google/genai';
+import { resolveActiveAiProvider } from './aiProvider.ts';
+import { generateOllamaStructuredJSON } from './ollamaClient.ts';
 
 const MODEL_NAME = 'gemini-helium';
 const DEFAULT_TIMEOUT_MS = 45000;
 const MAX_RETRIES = 2;
 
 let cachedClient: GoogleGenAI | null = null;
+let quotaBlockedUntilMs = 0;
+let lastQuotaMessage = '';
+
+export class GeminiRateLimitError extends Error {
+  readonly status = 429;
+  readonly code = 'RATE_LIMITED';
+  constructor(message: string) {
+    super(message);
+    this.name = 'GeminiRateLimitError';
+  }
+}
+
+function isRateLimitMessage(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    message.includes('429') ||
+    lower.includes('rate limit') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('too_many_requests')
+  );
+}
+
+function parseRetryDelayMs(message: string): number {
+  let ms = 0;
+  const h = message.match(/(\d+)\s*h/i);
+  const m = message.match(/(\d+)\s*m/i);
+  const s = message.match(/(\d+)\s*s/i);
+  if (h) ms += Number(h[1]) * 3600_000;
+  if (m) ms += Number(m[1]) * 60_000;
+  if (s) ms += Number(s[1]) * 1000;
+  // Default 60s cooldown if server omitted exact duration; clamp to max 2h
+  if (ms <= 0) return 60_000;
+  return Math.min(ms, 2 * 3600_000);
+}
+
+function formatRemaining(ms: number): string {
+  const totalSec = Math.max(1, Math.ceil(ms / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return min > 0 ? `${min}m ${sec}s` : `${sec}s`;
+}
+
+function assertQuotaAvailable(): void {
+  const remaining = quotaBlockedUntilMs - Date.now();
+  if (remaining > 0) {
+    throw new GeminiRateLimitError(
+      `Free Tier daily quota reached for ${MODEL_NAME}. Please retry in ${formatRemaining(remaining)} (all saved data and progress remain intact).`,
+    );
+  }
+}
+
+function recordQuotaBlock(rawMessage: string): GeminiRateLimitError {
+  const delay = parseRetryDelayMs(rawMessage);
+  quotaBlockedUntilMs = Date.now() + delay;
+  lastQuotaMessage = `Free Tier daily quota reached for ${MODEL_NAME}. Please retry in ${formatRemaining(delay)} (all saved data and progress remain intact).`;
+  return new GeminiRateLimitError(lastQuotaMessage);
+}
 
 function getClient(): GoogleGenAI {
   const apiKey = process.env['GEMINI_API_KEY'];
@@ -61,6 +120,27 @@ export interface StructuredGeminiOptions {
 export async function generateStructuredJSON<T>(
   options: StructuredGeminiOptions,
 ): Promise<{ data: T; durationMs: number; retryCount: number }> {
+  // Prefer local Ollama when active (zero external API keys required!)
+  const resolved = await resolveActiveAiProvider();
+  if (resolved.active === 'ollama') {
+    const out = await generateOllamaStructuredJSON<T>({
+      systemInstruction: options.systemInstruction,
+      input: options.input,
+      schema: options.schema,
+      modelOverride: resolved.model,
+      timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    });
+    return {
+      data: out.data,
+      durationMs: out.durationMs,
+      retryCount: out.retryCount,
+    };
+  }
+  if (resolved.active === 'unavailable') {
+    throw new Error(resolved.reason);
+  }
+
+  assertQuotaAvailable();
   const ai = getClient();
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const label = options.label ?? 'structured-agent';
@@ -108,6 +188,9 @@ export async function generateStructuredJSON<T>(
     } catch (error) {
       lastError = error;
       const message = error instanceof Error ? error.message : String(error);
+      if (isRateLimitMessage(message)) {
+        throw recordQuotaBlock(message);
+      }
       // Do not retry auth / invalid key / schema errors
       if (
         message.includes('API_KEY_INVALID') ||
@@ -126,7 +209,7 @@ export async function generateStructuredJSON<T>(
   }
 
   const errMsg = lastError instanceof Error ? lastError.message : 'Gemini generation failed';
-  throw new Error(errMsg, { cause: lastError });
+  throw new Error(errMsg);
 }
 
 export async function generateTextResponse(options: {
@@ -136,6 +219,7 @@ export async function generateTextResponse(options: {
   timeoutMs?: number;
   label?: string;
 }): Promise<{ text: string; durationMs: number; retryCount: number }> {
+  assertQuotaAvailable();
   const ai = getClient();
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const label = options.label ?? 'text-agent';
@@ -171,6 +255,9 @@ export async function generateTextResponse(options: {
     } catch (error) {
       lastError = error;
       const message = error instanceof Error ? error.message : String(error);
+      if (isRateLimitMessage(message)) {
+        throw recordQuotaBlock(message);
+      }
       if (
         message.includes('API_KEY_INVALID') ||
         message.includes('PERMISSION_DENIED') ||
@@ -188,5 +275,5 @@ export async function generateTextResponse(options: {
   }
 
   const errMsg = lastError instanceof Error ? lastError.message : 'Gemini generation failed';
-  throw new Error(errMsg, { cause: lastError });
+  throw new Error(errMsg);
 }

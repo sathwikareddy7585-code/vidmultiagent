@@ -18,6 +18,7 @@ import {
   companies,
   companyReports,
   departments,
+  devProjects,
   financialRecords,
   hrRecords,
   knowledgeDocs,
@@ -52,6 +53,41 @@ import {
   reviewTaskByTeamLead,
   runChainOfCommandWorkflow,
 } from './src/server/phase2Orchestrator.ts';
+import {
+  cancelDevProject,
+  createDevProject,
+  getDevProjectSnapshot,
+  pauseDevProject,
+  recoverInterruptedDevProjects,
+  requestDeploymentApproval,
+  retryDevWorkflowStep,
+  runProjectVerification,
+  startDevProjectWorkflow,
+} from './src/server/devOrchestrator.ts';
+import {
+  checkPreviewHealth,
+  detectExecutionCapabilities,
+  runProjectGitDiff,
+  startPreviewSession,
+  stopPreviewSession,
+} from './src/server/executionWorker.ts';
+import {
+  createWorkspaceZip,
+  getFileVersionHistory,
+  listWorkspaceFiles,
+  readWorkspaceFile,
+  writeWorkspaceFile,
+} from './src/server/workspaceManager.ts';
+import {
+  runInfrastructureCheck,
+  testGeminiConnectivity,
+  testLocalAiInference,
+  testSecureCodeExecution,
+} from './src/server/infraCheck.ts';
+import { probeWorkerHealth } from './src/server/executionProviders.ts';
+import { saveLocalAiSettings } from './src/server/hardwareConfig.ts';
+import { checkOllamaStatus, pullOllamaModel } from './src/server/ollamaClient.ts';
+import { runQuotaSmartNativeBuild } from './src/server/nativeCompactPipeline.ts';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -113,8 +149,22 @@ async function resolveCompany(req: AuthRequest, res: express.Response) {
 }
 
 function sendError(res: express.Response, error: unknown, fallback = 'Request failed') {
-  console.error(fallback, error);
   const message = error instanceof Error ? error.message : fallback;
+  const lower = message.toLowerCase();
+  const isRateLimit =
+    (error as { status?: number })?.status === 429 ||
+    message.includes('429') ||
+    lower.includes('rate limit') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('free tier daily quota');
+
+  if (isRateLimit) {
+    console.warn(`[quota] ${fallback}: ${message}`);
+    res.status(429).json({ error: message, code: 'RATE_LIMITED' });
+    return;
+  }
+
+  console.error(fallback, error);
   const status = message.includes('paused by the Founder')
     ? 409
     : message.includes('not found')
@@ -1556,6 +1606,585 @@ app.get('/api/companies/:companyId/logs', requireAuth, async (req: AuthRequest, 
   }
 });
 
+// ---------- INFRASTRUCTURE SETUP WIZARD ----------
+app.get('/api/infra/status', requireAuth, async (_req, res) => {
+  try {
+    const report = await runInfrastructureCheck();
+    res.json(report);
+  } catch (error) {
+    sendError(res, error, 'Failed to inspect infrastructure status');
+  }
+});
+
+app.post('/api/infra/test-gemini', requireAuth, aiLimiter, async (_req, res) => {
+  try {
+    const result = await testGeminiConnectivity();
+    res.json(result);
+  } catch (error) {
+    sendError(res, error, 'Gemini connectivity test failed');
+  }
+});
+
+app.post('/api/infra/test-worker', requireAuth, async (_req, res) => {
+  try {
+    const result = await probeWorkerHealth();
+    res.json(result);
+  } catch (error) {
+    sendError(res, error, 'Worker connectivity test failed');
+  }
+});
+
+app.post('/api/infra/test-ollama', requireAuth, async (_req, res) => {
+  try {
+    const result = await testLocalAiInference();
+    res.json(result);
+  } catch (error) {
+    sendError(res, error, 'Local Ollama inference test failed');
+  }
+});
+
+app.post('/api/infra/test-execution', requireAuth, async (_req, res) => {
+  try {
+    const result = await testSecureCodeExecution();
+    res.json(result);
+  } catch (error) {
+    sendError(res, error, 'Secure execution check failed');
+  }
+});
+
+app.get('/api/infra/ollama/models', requireAuth, async (_req, res) => {
+  try {
+    const status = await checkOllamaStatus();
+    res.json(status);
+  } catch (error) {
+    sendError(res, error, 'Failed to list Ollama models');
+  }
+});
+
+app.put('/api/infra/ai-settings', requireAuth, async (req, res) => {
+  try {
+    const schema = z.object({
+      providerMode: z.enum(['auto', 'ollama', 'managed_platform']).optional(),
+      ollamaBaseUrl: z.string().url().optional(),
+      selectedModel: z.string().max(120).optional(),
+      embeddingModel: z.string().max(120).optional(),
+      executionProfile: z.enum(['auto', 'low_memory', 'balanced', 'high_performance']).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid AI settings payload' });
+      return;
+    }
+    const saved = saveLocalAiSettings(parsed.data);
+    res.json({ settings: saved });
+  } catch (error) {
+    sendError(res, error, 'Failed to save local AI settings');
+  }
+});
+
+app.post('/api/infra/ollama/pull', requireAuth, async (req, res) => {
+  try {
+    const schema = z.object({
+      model: z.string().min(2).max(120).regex(/^[a-zA-Z0-9._:/-]+$/),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid Ollama model name' });
+      return;
+    }
+    const result = await pullOllamaModel(parsed.data.model);
+    res.json(result);
+  } catch (error) {
+    sendError(res, error, 'Failed to pull Ollama model');
+  }
+});
+
+// ---------- PHASE 3: AUTONOMOUS PRODUCT DEVELOPMENT ENGINE ----------
+app.get('/api/dev/capabilities', requireAuth, (_req, res) => {
+  res.json({ capabilities: detectExecutionCapabilities(true) });
+});
+
+app.get('/api/companies/:companyId/dev-projects', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const rows = await db
+      .select()
+      .from(devProjects)
+      .where(eq(devProjects.companyId, ctx.company.id))
+      .orderBy(desc(devProjects.updatedAt));
+    res.json({ devProjects: rows, capabilities: detectExecutionCapabilities() });
+  } catch (error) {
+    sendError(res, error, 'Failed to list development projects');
+  }
+});
+
+app.post('/api/companies/:companyId/dev-projects', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const schema = z.object({
+      name: z.string().min(2).max(120),
+      idea: z.string().min(10).max(4000),
+      techStack: z.enum(['react-fastapi-sqlite', 'react-node-sqlite', 'custom']).default('react-fastapi-sqlite'),
+      maxToolCallsPerStep: z.number().int().min(4).max(24).optional(),
+      maxDebugRetries: z.number().int().min(0).max(3).optional(),
+      autoStart: z.boolean().optional(),
+      executionStyle: z.enum(['quota_smart', 'multi_turn']).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid product project payload' });
+      return;
+    }
+    const project = await createDevProject({
+      companyId: ctx.company.id,
+      name: parsed.data.name,
+      idea: parsed.data.idea,
+      techStack: parsed.data.techStack,
+      maxToolCallsPerStep: parsed.data.maxToolCallsPerStep,
+      maxDebugRetries: parsed.data.maxDebugRetries,
+    });
+    let started = false;
+    if (parsed.data.autoStart) {
+      const startRes =
+        parsed.data.executionStyle === 'multi_turn'
+          ? await startDevProjectWorkflow(ctx.company.id, project.id)
+          : (() => {
+              void runQuotaSmartNativeBuild(ctx.company.id, project.id).catch((err) => {
+                console.error('Quota-smart native build error:', err);
+              });
+              return { started: true };
+            })();
+      started = startRes.started;
+    }
+    res.status(201).json({ devProject: project, started });
+  } catch (error) {
+    sendError(res, error, 'Failed to create development project');
+  }
+});
+
+app.get('/api/companies/:companyId/dev-projects/:devProjectId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const snapshot = await getDevProjectSnapshot(ctx.company.id, devProjectId);
+    if (!snapshot) {
+      res.status(404).json({ error: 'Development project not found' });
+      return;
+    }
+    res.json(snapshot);
+  } catch (error) {
+    sendError(res, error, 'Failed to load development project');
+  }
+});
+
+app.post('/api/companies/:companyId/dev-projects/:devProjectId/start', requireAuth, aiLimiter, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const result = await startDevProjectWorkflow(ctx.company.id, devProjectId);
+    res.json(result);
+  } catch (error) {
+    sendError(res, error, 'Failed to start autonomous development');
+  }
+});
+
+app.post('/api/companies/:companyId/dev-projects/:devProjectId/run-native', requireAuth, aiLimiter, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const [owned] = await db
+      .select()
+      .from(devProjects)
+      .where(and(eq(devProjects.id, devProjectId), eq(devProjects.companyId, ctx.company.id)))
+      .limit(1);
+    if (!owned) {
+      res.status(404).json({ error: 'Development project not found' });
+      return;
+    }
+    res.status(202).json({ started: true, mode: 'quota_smart_native' });
+    void runQuotaSmartNativeBuild(ctx.company.id, devProjectId).catch((err) => {
+      console.error('Quota-smart native build error:', err);
+    });
+  } catch (error) {
+    sendError(res, error, 'Failed to launch quota-smart native build');
+  }
+});
+
+app.post('/api/companies/:companyId/dev-projects/:devProjectId/pause', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const updated = await pauseDevProject(ctx.company.id, devProjectId);
+    res.json({ devProject: updated });
+  } catch (error) {
+    sendError(res, error, 'Failed to pause project');
+  }
+});
+
+app.post('/api/companies/:companyId/dev-projects/:devProjectId/resume', requireAuth, aiLimiter, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const result = await startDevProjectWorkflow(ctx.company.id, devProjectId);
+    res.json(result);
+  } catch (error) {
+    sendError(res, error, 'Failed to resume project');
+  }
+});
+
+app.post('/api/companies/:companyId/dev-projects/:devProjectId/cancel', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const updated = await cancelDevProject(ctx.company.id, devProjectId);
+    res.json({ devProject: updated });
+  } catch (error) {
+    sendError(res, error, 'Failed to cancel project');
+  }
+});
+
+app.post('/api/companies/:companyId/dev-projects/:devProjectId/steps/:stageKey/retry', requireAuth, aiLimiter, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    const stageKey = String(req.params.stageKey ?? '').trim();
+    if (!devProjectId || !stageKey) {
+      res.status(400).json({ error: 'Invalid retry request' });
+      return;
+    }
+    const [owned] = await db
+      .select()
+      .from(devProjects)
+      .where(and(eq(devProjects.id, devProjectId), eq(devProjects.companyId, ctx.company.id)))
+      .limit(1);
+    if (!owned) {
+      res.status(404).json({ error: 'Development project not found' });
+      return;
+    }
+    const result = await retryDevWorkflowStep(ctx.company.id, devProjectId, stageKey);
+    res.json(result);
+  } catch (error) {
+    sendError(res, error, 'Failed to retry workflow step');
+  }
+});
+
+app.post('/api/companies/:companyId/dev-projects/:devProjectId/change-request', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    const schema = z.object({ requirements: z.string().min(5).max(3000) });
+    const parsed = schema.safeParse(req.body);
+    if (!devProjectId || !parsed.success) {
+      res.status(400).json({ error: 'Invalid change request' });
+      return;
+    }
+    const [updated] = await db
+      .update(devProjects)
+      .set({ requirementsOverride: parsed.data.requirements, updatedAt: new Date() })
+      .where(and(eq(devProjects.id, devProjectId), eq(devProjects.companyId, ctx.company.id)))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Development project not found' });
+      return;
+    }
+    res.json({ devProject: updated });
+  } catch (error) {
+    sendError(res, error, 'Failed to save change request');
+  }
+});
+
+app.get('/api/companies/:companyId/dev-projects/:devProjectId/files', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const [owned] = await db
+      .select()
+      .from(devProjects)
+      .where(and(eq(devProjects.id, devProjectId), eq(devProjects.companyId, ctx.company.id)))
+      .limit(1);
+    if (!owned) {
+      res.status(404).json({ error: 'Development project not found' });
+      return;
+    }
+    res.json({ files: listWorkspaceFiles(devProjectId, '.', false) });
+  } catch (error) {
+    sendError(res, error, 'Failed to list workspace files');
+  }
+});
+
+app.get('/api/companies/:companyId/dev-projects/:devProjectId/file', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    const relPath = typeof req.query['path'] === 'string' ? req.query['path'] : '';
+    if (!devProjectId || !relPath) {
+      res.status(400).json({ error: 'Missing file path' });
+      return;
+    }
+    const [owned] = await db
+      .select()
+      .from(devProjects)
+      .where(and(eq(devProjects.id, devProjectId), eq(devProjects.companyId, ctx.company.id)))
+      .limit(1);
+    if (!owned) {
+      res.status(404).json({ error: 'Development project not found' });
+      return;
+    }
+    const file = readWorkspaceFile(devProjectId, relPath, 200000);
+    const versions = await getFileVersionHistory(devProjectId, relPath);
+    res.json({ file, versions });
+  } catch (error) {
+    sendError(res, error, 'Failed to read workspace file');
+  }
+});
+
+app.put('/api/companies/:companyId/dev-projects/:devProjectId/file', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    const schema = z.object({
+      path: z.string().min(1).max(300),
+      content: z.string().max(500000),
+      changeSummary: z.string().max(300).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!devProjectId || !parsed.success) {
+      res.status(400).json({ error: 'Invalid file save payload' });
+      return;
+    }
+    const [owned] = await db
+      .select()
+      .from(devProjects)
+      .where(and(eq(devProjects.id, devProjectId), eq(devProjects.companyId, ctx.company.id)))
+      .limit(1);
+    if (!owned) {
+      res.status(404).json({ error: 'Development project not found' });
+      return;
+    }
+    const saved = await writeWorkspaceFile({
+      devProjectId,
+      companyId: ctx.company.id,
+      relPath: parsed.data.path,
+      content: parsed.data.content,
+      authorAgent: 'Founder',
+      changeSummary: parsed.data.changeSummary ?? 'Edited by Founder',
+      stageKey: 'founder',
+    });
+    res.json({ saved });
+  } catch (error) {
+    sendError(res, error, 'Failed to save file');
+  }
+});
+
+app.get('/api/companies/:companyId/dev-projects/:devProjectId/git-diff', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const [owned] = await db
+      .select()
+      .from(devProjects)
+      .where(and(eq(devProjects.id, devProjectId), eq(devProjects.companyId, ctx.company.id)))
+      .limit(1);
+    if (!owned) {
+      res.status(404).json({ error: 'Development project not found' });
+      return;
+    }
+    const diff = await runProjectGitDiff(ctx.company.id, devProjectId, 'Founder');
+    res.json(diff);
+  } catch (error) {
+    sendError(res, error, 'Failed to run git diff');
+  }
+});
+
+app.post('/api/companies/:companyId/dev-projects/:devProjectId/verify', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const [owned] = await db
+      .select()
+      .from(devProjects)
+      .where(and(eq(devProjects.id, devProjectId), eq(devProjects.companyId, ctx.company.id)))
+      .limit(1);
+    if (!owned) {
+      res.status(404).json({ error: 'Development project not found' });
+      return;
+    }
+    const result = await runProjectVerification(ctx.company.id, devProjectId, 'Founder');
+    res.json(result);
+  } catch (error) {
+    sendError(res, error, 'Failed to run verification');
+  }
+});
+
+app.post('/api/companies/:companyId/dev-projects/:devProjectId/preview/start', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const [owned] = await db
+      .select()
+      .from(devProjects)
+      .where(and(eq(devProjects.id, devProjectId), eq(devProjects.companyId, ctx.company.id)))
+      .limit(1);
+    if (!owned) {
+      res.status(404).json({ error: 'Development project not found' });
+      return;
+    }
+    const session = await startPreviewSession(ctx.company.id, devProjectId, 'Founder');
+    res.json({ session });
+  } catch (error) {
+    sendError(res, error, 'Failed to start preview');
+  }
+});
+
+app.post('/api/companies/:companyId/dev-projects/:devProjectId/preview/stop', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const [owned] = await db
+      .select()
+      .from(devProjects)
+      .where(and(eq(devProjects.id, devProjectId), eq(devProjects.companyId, ctx.company.id)))
+      .limit(1);
+    if (!owned) {
+      res.status(404).json({ error: 'Development project not found' });
+      return;
+    }
+    const session = await stopPreviewSession(ctx.company.id, devProjectId, 'Founder');
+    res.json({ session });
+  } catch (error) {
+    sendError(res, error, 'Failed to stop preview');
+  }
+});
+
+app.post('/api/companies/:companyId/dev-projects/:devProjectId/preview/health', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const [owned] = await db
+      .select()
+      .from(devProjects)
+      .where(and(eq(devProjects.id, devProjectId), eq(devProjects.companyId, ctx.company.id)))
+      .limit(1);
+    if (!owned) {
+      res.status(404).json({ error: 'Development project not found' });
+      return;
+    }
+    const health = await checkPreviewHealth(ctx.company.id, devProjectId, 'Founder');
+    res.json(health);
+  } catch (error) {
+    sendError(res, error, 'Failed to check preview health');
+  }
+});
+
+app.get('/api/companies/:companyId/dev-projects/:devProjectId/export', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const [owned] = await db
+      .select()
+      .from(devProjects)
+      .where(and(eq(devProjects.id, devProjectId), eq(devProjects.companyId, ctx.company.id)))
+      .limit(1);
+    if (!owned) {
+      res.status(404).json({ error: 'Development project not found' });
+      return;
+    }
+    const { filename, buffer } = createWorkspaceZip(devProjectId, owned.slug);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(buffer);
+  } catch (error) {
+    sendError(res, error, 'Failed to export workspace');
+  }
+});
+
+app.post('/api/companies/:companyId/dev-projects/:devProjectId/request-deploy', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid dev project ID' });
+      return;
+    }
+    const approval = await requestDeploymentApproval(ctx.company.id, devProjectId);
+    res.status(201).json({ approval });
+  } catch (error) {
+    sendError(res, error, 'Failed to request deployment approval');
+  }
+});
+
 // Global JSON error handler for malformed payloads or unexpected middleware errors
 app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
   if (req.path.startsWith('/api')) {
@@ -1594,6 +2223,9 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`AutoCompany server listening on http://0.0.0.0:${PORT}`);
+    void recoverInterruptedDevProjects().catch((err) => {
+      console.error('Failed to recover interrupted dev projects:', err);
+    });
   });
 }
 
