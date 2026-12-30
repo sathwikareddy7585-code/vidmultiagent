@@ -8,9 +8,22 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { collection, getDocs, limit, query, where } from 'firebase/firestore';
 import { Check, Pause, Play, Sparkles, X } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
-import type { Company, OverviewData, ViewKey } from '../../types.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { db } from '../../lib/firebase.ts';
+import {
+  decideApprovalTransaction,
+  listAgents,
+  listDepartments,
+  listProjects,
+  setCompanyWorkflowStatus,
+  stableNumericId,
+  updateCompanyProfile,
+  type FsApproval,
+  type FsAuditLog,
+} from '../../lib/firestore/index.ts';
+import type { ActivityLog, Approval, Company, OverviewData, ViewKey } from '../../types.ts';
 import {
   LoadingRows,
   MetricBlock,
@@ -19,6 +32,22 @@ import {
   SecondaryButton,
   StatusText,
 } from '../ui.tsx';
+
+function getFirestoreCompanyId(company: Company): string | null {
+  const cid = (company as Company & { firestoreId?: string }).firestoreId;
+  return typeof cid === 'string' && cid.trim() ? cid.trim() : null;
+}
+
+function toIso(ts: unknown): string {
+  if (ts && typeof ts === 'object' && 'toDate' in ts && typeof (ts as { toDate?: unknown }).toDate === 'function') {
+    try {
+      return (ts as { toDate: () => Date }).toDate().toISOString();
+    } catch {
+      return new Date().toISOString();
+    }
+  }
+  return typeof ts === 'string' && ts ? ts : new Date().toISOString();
+}
 
 export function OverviewView({
   company,
@@ -37,17 +66,105 @@ export function OverviewView({
   const [busyCeo, setBusyCeo] = useState(false);
   const [busyToggle, setBusyToggle] = useState(false);
   const [ceoMessage, setCeoMessage] = useState<string | null>(null);
+  const [approvalIdMap, setApprovalIdMap] = useState<Record<number, string>>({});
+
+  const loadFromFirestore = async (fsCompanyId: string): Promise<OverviewData> => {
+    const [depts, agents, projects, approvalsSnap, auditSnap] = await Promise.all([
+      listDepartments(fsCompanyId, 50),
+      listAgents(fsCompanyId, 100),
+      listProjects(fsCompanyId, 50),
+      getDocs(query(collection(db, `companies/${fsCompanyId}/approvals`), where('status', '==', 'pending'), limit(20))),
+      getDocs(query(collection(db, `companies/${fsCompanyId}/audit_logs`), limit(15))),
+    ]);
+
+    const approvals = approvalsSnap.docs.map((d) => d.data() as FsApproval);
+    const audits = auditSnap.docs.map((d) => d.data() as FsAuditLog);
+    const nextMap: Record<number, string> = {};
+
+    const mappedApprovals: Approval[] = approvals.map((a) => {
+      const nid = stableNumericId(a.id);
+      nextMap[nid] = a.id;
+      return {
+        id: nid,
+        companyId: company.id,
+        requestedByName: a.requestedByName,
+        category: a.category,
+        title: a.title,
+        description: a.description || '',
+        estimatedAmount: a.estimatedAmount !== undefined ? String(a.estimatedAmount) : null,
+        status: a.status,
+        decisionNotes: a.decisionNotes || null,
+        decidedAt: null,
+        createdAt: toIso(a.createdAt),
+      };
+    });
+    setApprovalIdMap(nextMap);
+
+    const mappedLogs: ActivityLog[] = audits.map((l) => ({
+      id: stableNumericId(l.id),
+      actorType: l.actorType,
+      actorName: l.actorName,
+      action: l.action,
+      entityType: l.entityType,
+      details: l.details || '',
+      level: l.level,
+      createdAt: toIso(l.createdAt),
+    }));
+
+    const deptPerformance = depts.map((d) => ({
+      id: stableNumericId(d.id),
+      name: d.name,
+      code: d.code,
+      agentCount: agents.filter((a) => a.departmentId === d.id).length,
+      totalTasks: 0,
+      completedTasks: 0,
+      budgetAllocated: Number(d.budgetAllocated) || 0,
+    }));
+
+    return {
+      company,
+      metrics: {
+        totalAgents: agents.length,
+        activeAgents: agents.filter((a) => a.status === 'active').length,
+        departments: depts.length,
+        activeProjects: projects.filter((p) => p.status === 'active' || p.status === 'planned').length,
+        pendingTasks: 0,
+        completedTasks: 0,
+        activeMeetings: 0,
+        pendingApprovals: mappedApprovals.length,
+        totalPipelineValue: 0,
+        simulatedBudgetTotal: depts.reduce((sum, d) => sum + (Number(d.budgetAllocated) || 0), 0),
+      },
+      deptPerformance,
+      pipelineByStage: [],
+      recentActivities: mappedLogs,
+      pendingApprovalsList: mappedApprovals,
+    };
+  };
 
   const load = async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/overview`);
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to load overview');
-      setData(json);
+      const fsCompanyId = getFirestoreCompanyId(company);
+      if (fsCompanyId) {
+        const fsOverview = await loadFromFirestore(fsCompanyId);
+        setData(fsOverview);
+        return;
+      }
+      const res = await apiJsonRequest<OverviewData>(`/api/companies/${company.id}/overview`);
+      setData(res.data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load dashboard');
+      const fsCompanyId = getFirestoreCompanyId(company);
+      if (shouldFallbackToFirestoreClient(err) && fsCompanyId) {
+        const fsOverview = await loadFromFirestore(fsCompanyId).catch((fsErr) => {
+          setError(fsErr instanceof Error ? fsErr.message : 'Unable to load dashboard from Firestore.');
+          return null;
+        });
+        if (fsOverview) setData(fsOverview);
+      } else {
+        setError(err instanceof Error ? err.message : 'Unable to load dashboard');
+      }
     } finally {
       setLoading(false);
     }
@@ -62,12 +179,35 @@ export function OverviewView({
     setCeoMessage(null);
     setError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/ceo/bootstrap`, {
+      const fsCompanyId = getFirestoreCompanyId(company);
+      if (fsCompanyId) {
+        const planRes = await apiJsonRequest<{ output?: { strategicPlan?: string } }>('/api/ai/ceo-plan', {
+          method: 'POST',
+          body: JSON.stringify({
+            companyName: company.name,
+            industry: company.industry,
+            description: company.description,
+            initialIdea: company.initialIdea || company.description,
+            objectives: company.objectives,
+            goals: company.goals,
+            targetCustomers: company.targetCustomers,
+          }),
+          timeoutMs: 45_000,
+        });
+        const planText = planRes.data?.output?.strategicPlan;
+        if (!planText) {
+          throw new Error('CEO planning did not return a strategic plan.');
+        }
+        await updateCompanyProfile(fsCompanyId, { ceoStrategicPlan: planText });
+        onCompanyChange({ ...company, ceoStrategicPlan: planText });
+        setCeoMessage('CEO generated and saved a fresh strategic plan to Cloud Firestore.');
+        await load();
+        return;
+      }
+      const res = await apiJsonRequest<{ company: Company }>(`/api/companies/${company.id}/ceo/bootstrap`, {
         method: 'POST',
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'CEO planning failed');
-      onCompanyChange(json.company);
+      onCompanyChange(res.data.company);
       setCeoMessage('CEO generated a fresh strategic plan, updated department KPIs, and queued a governance approval.');
       await load();
     } catch (err) {
@@ -82,13 +222,18 @@ export function OverviewView({
     setError(null);
     try {
       const next = company.workflowStatus === 'active' ? 'paused' : 'active';
-      const res = await authFetch(`/api/companies/${company.id}`, {
+      const fsCompanyId = getFirestoreCompanyId(company);
+      if (fsCompanyId) {
+        await setCompanyWorkflowStatus(fsCompanyId, next);
+        onCompanyChange({ ...company, workflowStatus: next });
+        await load();
+        return;
+      }
+      const res = await apiJsonRequest<{ company: Company }>(`/api/companies/${company.id}`, {
         method: 'PATCH',
         body: JSON.stringify({ workflowStatus: next }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to update status');
-      onCompanyChange(json.company);
+      onCompanyChange(res.data.company);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update workflow state');
@@ -100,12 +245,18 @@ export function OverviewView({
   const handleApproval = async (id: number, status: 'approved' | 'rejected') => {
     setError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/approvals/${id}`, {
+      const fsCompanyId = getFirestoreCompanyId(company);
+      if (fsCompanyId) {
+        const docId = approvalIdMap[id];
+        if (!docId) throw new Error('Approval record reference not found.');
+        await decideApprovalTransaction(fsCompanyId, docId, status);
+        await load();
+        return;
+      }
+      await apiJsonRequest(`/api/companies/${company.id}/approvals/${id}`, {
         method: 'PATCH',
         body: JSON.stringify({ status }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Decision failed');
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Approval update failed');

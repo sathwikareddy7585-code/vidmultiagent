@@ -90,33 +90,36 @@ export interface CreateCompanyInput {
 
 export async function createOrSyncCompanyOrganization(input: CreateCompanyInput): Promise<FsCompany> {
   const { uid, displayName } = requireUid();
-  const companyId = input.id ? sanitizeId(input.id, 'co') : makeDocId('co');
+  if (!auth.currentUser?.emailVerified) {
+    throw new Error('Please verify your email address before creating a company in Cloud Firestore.');
+  }
+  const companyName = clampStr(input.name, LIMITS.COMPANY_NAME_MAX);
+  const industry = clampStr(input.industry, LIMITS.INDUSTRY_MAX);
+  if (companyName.length < 2) {
+    throw new Error('Company name must be at least 2 characters.');
+  }
+  if (industry.length < 2) {
+    throw new Error('Industry must be at least 2 characters.');
+  }
+
+  // Deterministic idempotency ID prevents duplicate companies on retries/double-submits
+  const nameSlug = sanitizeSlug(companyName).slice(0, 32) || 'company';
+  const uidPrefix = uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10).toLowerCase() || 'usr';
+  const companyId = input.id ? sanitizeId(input.id, 'co') : sanitizeId(`co_${uidPrefix}_${nameSlug}`, 'co');
+
   const existing = await getDoc(doc(db, 'companies', companyId)).catch((error) => {
-    // Expected permission denied only if doc doesn't exist? Rules deny missing doc read unless owner
     const msg = error instanceof Error ? error.message : '';
     if (msg.toLowerCase().includes('permission')) return null;
     handleFirestoreError(error, OperationType.GET, `companies/${companyId}`);
   });
 
-  if (existing && existing.exists()) {
-    const data = existing.data() as FsCompany;
-    if (data.initialized) {
-      return data;
-    }
-  }
-
-  // Batch 1: Atomically create root company + founder membership (satisfies existsAfter/getAfter in rules)
-  const batch1 = writeBatch(db);
   const companyRef = doc(db, 'companies', companyId);
   const memberRef = doc(db, 'companies', companyId, 'members', uid);
-  const companyName = clampStr(input.name, LIMITS.COMPANY_NAME_MAX);
-  const industry = clampStr(input.industry, LIMITS.INDUSTRY_MAX);
-
   const companyPayload: Record<string, unknown> = {
     id: companyId,
     ownerId: uid,
-    name: companyName.length >= 2 ? companyName : 'AutoCompany',
-    industry: industry.length >= 2 ? industry : 'Technology',
+    name: companyName,
+    industry,
     description: clampStr(input.description, LIMITS.DESCRIPTION_MAX),
     objectives: clampStr(input.objectives, LIMITS.DESCRIPTION_MAX),
     initialIdea: clampStr(input.initialIdea, LIMITS.INITIAL_IDEA_MAX),
@@ -134,26 +137,35 @@ export async function createOrSyncCompanyOrganization(input: CreateCompanyInput)
     updatedAt: serverTimestamp(),
   };
 
-  const memberPayload = {
-    userId: uid,
-    companyId,
-    displayName,
-    role: 'founder',
-    status: 'active',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
+  if (existing && existing.exists()) {
+    const data = existing.data() as FsCompany;
+    if (data.initialized) {
+      return data;
+    }
+    // Partial initialization recovery: root company + membership already exist, proceed to batch2
+  } else {
+    // Batch 1: Atomically create root company + founder membership (satisfies existsAfter/getAfter in rules)
+    const batch1 = writeBatch(db);
+    const memberPayload = {
+      userId: uid,
+      companyId,
+      displayName,
+      role: 'founder',
+      status: 'active',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    batch1.set(companyRef, companyPayload);
+    batch1.set(memberRef, memberPayload);
 
-  batch1.set(companyRef, companyPayload);
-  batch1.set(memberRef, memberPayload);
-
-  try {
-    await batch1.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `companies/${companyId}`);
+    try {
+      await batch1.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `companies/${companyId}`);
+    }
   }
 
-  // Batch 2: Provision CEO, 11 departments, executives/heads, team leads, specialized employees, memory, kickoff message, decision, notification, audit log
+  // Batch 2: Provision CEO, 11 departments, executives/heads, team leads, specialized employees, initial project, memory, kickoff message, decision, notification, audit log
   const batch2 = writeBatch(db);
   const ceoId = sanitizeId(`${companyId}_ceo`, 'agent');
 
@@ -378,6 +390,23 @@ export async function createOrSyncCompanyOrganization(input: CreateCompanyInput)
     createdAt: serverTimestamp(),
   });
 
+  // Initial product project derived from Founder's initial idea (idempotent ID)
+  const initialProjectId = sanitizeId(`${companyId}_prj_mvp`, 'prj');
+  batch2.set(doc(db, 'companies', companyId, 'projects', initialProjectId), {
+    id: initialProjectId,
+    companyId,
+    ownerId: uid,
+    name: clampStr(`${companyName} — Initial Product MVP`, LIMITS.PROJECT_NAME_MAX),
+    description: clampStr(input.initialIdea || input.description || 'Initial autonomous product initiative.', LIMITS.PROJECT_DESC_MAX),
+    techStack: 'React + TypeScript + Firebase Auth + Cloud Firestore',
+    status: 'planned',
+    priority: 'high',
+    progress: 0,
+    currentStage: 'initialized',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
   batch2.update(companyRef, {
     initialized: true,
     updatedAt: serverTimestamp(),
@@ -390,7 +419,10 @@ export async function createOrSyncCompanyOrganization(input: CreateCompanyInput)
   }
 
   const saved = await getCompany(companyId);
-  return saved!;
+  if (!saved || !saved.initialized) {
+    throw new Error('Company initialization could not be verified in Cloud Firestore. Please retry setup.');
+  }
+  return saved;
 }
 
 export async function setCompanyWorkflowStatus(

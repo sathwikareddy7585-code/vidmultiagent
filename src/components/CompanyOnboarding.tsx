@@ -1,7 +1,12 @@
 import React, { useState } from 'react';
 import { Building2 } from 'lucide-react';
-import { authFetch } from '../lib/firebase.ts';
-import { createOrSyncCompanyOrganization } from '../lib/firestore/index.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../lib/apiClient.ts';
+import { auth } from '../lib/firebase.ts';
+import {
+  createOrSyncCompanyOrganization,
+  mapFsCompanyToCompany,
+  updateCompanyProfile,
+} from '../lib/firestore/index.ts';
 import type { Company } from '../types.ts';
 import { FieldLabel, PrimaryButton, SecondaryButton, inputClassName } from './ui.tsx';
 
@@ -23,6 +28,7 @@ export function CompanyOnboarding({
   const [operationalPreferences, setOperationalPreferences] = useState('Balanced Governance (Founder approves budgets & outreach)');
   const [includeDemoData, setIncludeDemoData] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const fillExample = () => {
@@ -39,46 +45,115 @@ export function CompanyOnboarding({
     e.preventDefault();
     setSubmitting(true);
     setError(null);
+    setStatusNote(null);
+
+    const payload = {
+      name: name.trim(),
+      industry: industry.trim(),
+      description: description.trim(),
+      initialIdea: initialIdea.trim(),
+      objectives: objectives.trim(),
+      goals: goals.trim(),
+      targetCustomers: targetCustomers.trim(),
+      companySize,
+      operationalPreferences,
+      includeDemoData,
+    };
+
     try {
-      const res = await authFetch('/api/companies', {
-        method: 'POST',
-        body: JSON.stringify({
-          name,
-          industry,
-          description,
-          initialIdea,
-          objectives,
-          goals,
-          targetCustomers,
-          companySize,
-          operationalPreferences,
-          includeDemoData,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to create company');
+      if (payload.name.length < 2 || payload.industry.length < 2) {
+        throw new Error('Company name and industry must be at least 2 characters.');
       }
-      const created = data.company as Company;
-      void createOrSyncCompanyOrganization({
-        id: `co_pg_${created.id}`,
-        name: created.name,
-        industry: created.industry,
-        description: created.description,
-        objectives: created.objectives,
-        initialIdea: created.initialIdea,
-        companySize: created.companySize,
-        operationalPreferences: created.operationalPreferences,
-        goals: created.goals,
-        targetCustomers: created.targetCustomers,
-        workflowStatus: created.workflowStatus,
-      }).catch((err) =>
-        console.warn('Firestore company sync skipped:', err instanceof Error ? err.message : err),
-      );
-      onCreated(created);
+      if (!auth.currentUser) {
+        throw new Error('Please sign in with Firebase Authentication before creating a company.');
+      }
+
+      setStatusNote('Contacting backend service...');
+      try {
+        const res = await apiJsonRequest<{ company?: Company }>('/api/companies', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+          timeoutMs: 30_000,
+        });
+        if (!res.data?.company) {
+          throw new Error('Backend did not return the created company record.');
+        }
+        const created = res.data.company;
+        void createOrSyncCompanyOrganization({
+          id: `co_pg_${created.id}`,
+          name: created.name,
+          industry: created.industry,
+          description: created.description,
+          objectives: created.objectives,
+          initialIdea: created.initialIdea,
+          companySize: created.companySize,
+          operationalPreferences: created.operationalPreferences,
+          goals: created.goals,
+          targetCustomers: created.targetCustomers,
+          workflowStatus: created.workflowStatus,
+        }).catch((err) =>
+          console.warn('Firestore company sync skipped:', err instanceof Error ? err.message : err),
+        );
+        onCreated(created);
+        return;
+      } catch (apiErr) {
+        if (!shouldFallbackToFirestoreClient(apiErr)) {
+          throw apiErr;
+        }
+      }
+
+      // Serverless / Vercel path: persist full organization directly in Cloud Firestore under security rules
+      if (!auth.currentUser.emailVerified) {
+        throw new Error(
+          'Your email address must be verified before creating a company in Cloud Firestore. Use the verification banner above or sign in with Google.',
+        );
+      }
+
+      setStatusNote('Saving company, CEO, 11 departments, agents, and initial project to Cloud Firestore...');
+      const fsCompany = await createOrSyncCompanyOrganization({
+        name: payload.name,
+        industry: payload.industry,
+        description: payload.description,
+        objectives: payload.objectives,
+        initialIdea: payload.initialIdea,
+        companySize: payload.companySize,
+        operationalPreferences: payload.operationalPreferences,
+        goals: payload.goals,
+        targetCustomers: payload.targetCustomers,
+        workflowStatus: 'active',
+      });
+
+      // Attempt real Gemini CEO strategic planning if server-side AI endpoint is configured
+      let finalCompany = fsCompany;
+      try {
+        setStatusNote('Requesting CEO strategic plan...');
+        const planRes = await apiJsonRequest<{ output?: { strategicPlan?: string } }>('/api/ai/ceo-plan', {
+          method: 'POST',
+          body: JSON.stringify({
+            companyName: payload.name,
+            industry: payload.industry,
+            description: payload.description,
+            initialIdea: payload.initialIdea,
+            objectives: payload.objectives,
+            goals: payload.goals,
+            targetCustomers: payload.targetCustomers,
+          }),
+          timeoutMs: 45_000,
+        });
+        const planText = planRes.data?.output?.strategicPlan;
+        if (planText) {
+          await updateCompanyProfile(fsCompany.id, { ceoStrategicPlan: planText });
+          finalCompany = { ...fsCompany, ceoStrategicPlan: planText };
+        }
+      } catch {
+        // Honest behavior: leave ceoStrategicPlan empty if GEMINI_API_KEY / endpoint is unavailable
+      }
+
+      onCreated(mapFsCompanyToCompany(finalCompany));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to create company');
+      setError(err instanceof Error ? err.message : 'Unable to create company. Please try again.');
     } finally {
+      setStatusNote(null);
       setSubmitting(false);
     }
   };
@@ -238,6 +313,12 @@ export function CompanyOnboarding({
             Include clearly labeled starter demo data (sample sales leads, simulated Q1 budget envelope, initial projects, and kickoff board meeting)
           </span>
         </label>
+
+        {statusNote && submitting && (
+          <div className="p-3 rounded-md border border-indigo-500/30 bg-indigo-500/10 text-xs text-indigo-700 dark:text-indigo-300">
+            {statusNote}
+          </div>
+        )}
 
         <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-200 dark:border-slate-800">
           {onCancel && (

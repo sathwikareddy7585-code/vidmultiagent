@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import { LogOut, Moon, Pause, Play, Plus, ShieldCheck, Sun } from 'lucide-react';
-import { auth, authFetch, firebaseMeta, logOut, reauthenticateWithGoogle } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { auth, firebaseMeta, logOut, reauthenticateWithGoogle } from '../../lib/firebase.ts';
 import { mapFirebaseAuthError } from '../../lib/firebaseAuthErrors.ts';
+import { setCompanyWorkflowStatus } from '../../lib/firestore/index.ts';
 import type { Company, UserProfile } from '../../types.ts';
 import { PageHeader, PrimaryButton, SecondaryButton } from '../ui.tsx';
 
@@ -30,12 +32,23 @@ export function SettingsView({
 
   const toggleWorkflow = async () => {
     const next = company.workflowStatus === 'active' ? 'paused' : 'active';
-    const res = await authFetch(`/api/companies/${company.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ workflowStatus: next }),
-    });
-    const json = await res.json();
-    if (res.ok) onCompanyChange(json.company);
+    try {
+      const res = await apiJsonRequest<{ company: Company }>(`/api/companies/${company.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ workflowStatus: next }),
+      });
+      if (res.data?.company) onCompanyChange(res.data.company);
+    } catch (err) {
+      if (shouldFallbackToFirestoreClient(err)) {
+        const fsId = (company as Company & { firestoreId?: string }).firestoreId;
+        if (fsId) {
+          await setCompanyWorkflowStatus(fsId, next);
+          onCompanyChange({ ...company, workflowStatus: next });
+        }
+      } else {
+        setReauthNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Unable to update workflow status.' });
+      }
+    }
   };
 
   const handleReauth = async () => {

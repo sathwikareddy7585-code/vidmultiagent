@@ -28,8 +28,9 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { auth, authFetch, getAuthToken, logOut, sendVerification } from './lib/firebase.ts';
-import { ensureUserProfile } from './lib/firestore/index.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from './lib/apiClient.ts';
+import { auth, getAuthToken, logOut, sendVerification } from './lib/firebase.ts';
+import { ensureUserProfile, listOwnedCompanies, mapFsCompanyToCompany } from './lib/firestore/index.ts';
 import type { Company, UserProfile, ViewKey } from './types.ts';
 import { AuthLanding } from './components/AuthLanding.tsx';
 import { CompanyOnboarding } from './components/CompanyOnboarding.tsx';
@@ -93,6 +94,7 @@ export default function App() {
   const [emailVerified, setEmailVerified] = useState(true);
   const [verificationMsg, setVerificationMsg] = useState<string | null>(null);
   const [verificationBusy, setVerificationBusy] = useState(false);
+  const [persistenceMode, setPersistenceMode] = useState<'hybrid' | 'firestore'>('hybrid');
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
@@ -118,54 +120,44 @@ export default function App() {
               console.warn('Firestore profile sync skipped:', err instanceof Error ? err.message : err),
             );
           }
-          const [meRes, compRes] = await Promise.all([
-            authFetch('/api/auth/me'),
-            authFetch('/api/companies'),
-          ]);
 
-          if (meRes.status === 404 || compRes.status === 404) {
-            const verifyRes = await authFetch('/api/auth/verify');
-            if (!verifyRes.ok) {
-              setSessionError('Unable to verify your Firebase ID token on the server. Please sign in again.');
-              return;
+          try {
+            const [meRes, compRes] = await Promise.all([
+              apiJsonRequest<{ user: UserProfile }>('/api/auth/me'),
+              apiJsonRequest<{ companies: Company[] }>('/api/companies'),
+            ]);
+            setPersistenceMode('hybrid');
+            setUser(meRes.data.user);
+            const list: Company[] = compRes.data.companies ?? [];
+            setCompanies(list);
+            if (list.length > 0) {
+              setActiveCompanyId(list[0].id);
+              setShowOnboarding(false);
+            } else {
+              setShowOnboarding(true);
             }
-            const verified = (await verifyRes.json().catch(() => ({}))) as {
-              uid?: string;
-              email?: string | null;
-              name?: string | null;
-            };
+          } catch (apiErr) {
+            if (!shouldFallbackToFirestoreClient(apiErr)) {
+              throw apiErr;
+            }
+            // Vercel / serverless mode: load founder profile & real companies directly from Cloud Firestore
+            setPersistenceMode('firestore');
             setUser({
               id: 0,
-              uid: verified.uid || fbUser.uid,
-              email: verified.email || fbUser.email || '',
-              displayName: verified.name || fbUser.displayName || fbUser.email?.split('@')[0] || 'Founder',
+              uid: fbUser.uid,
+              email: fbUser.email || '',
+              displayName: fbUser.displayName || fbUser.email?.split('@')[0] || 'Founder',
               role: 'founder',
             });
-            setCompanies([]);
-            setActiveCompanyId(null);
-            setShowOnboarding(true);
-            return;
-          }
-
-          const [meJson, compJson] = await Promise.all([
-            meRes.json().catch(() => ({})),
-            compRes.json().catch(() => ({})),
-          ]);
-          if (!meRes.ok || !compRes.ok) {
-            const msg =
-              (!meRes.ok ? meJson?.error : compJson?.error) ||
-              'Unable to verify your workspace session. Please retry or sign in again.';
-            setSessionError(String(msg));
-            return;
-          }
-          setUser(meJson.user);
-          const list: Company[] = compJson.companies ?? [];
-          setCompanies(list);
-          if (list.length > 0) {
-            setActiveCompanyId(list[0].id);
-            setShowOnboarding(false);
-          } else {
-            setShowOnboarding(true);
+            const fsCompanies = fbUser.emailVerified ? await listOwnedCompanies(25).catch(() => []) : [];
+            const mapped = fsCompanies.map(mapFsCompanyToCompany);
+            setCompanies(mapped);
+            if (mapped.length > 0) {
+              setActiveCompanyId(mapped[0].id);
+              setShowOnboarding(false);
+            } else {
+              setShowOnboarding(true);
+            }
           }
         } catch (err) {
           console.error('Failed initial load:', err);
@@ -193,7 +185,8 @@ export default function App() {
 
   // Authenticated WebSocket room subscription (local Express dev only; Vercel uses Firestore onSnapshot)
   useEffect(() => {
-    const wsEnabled = import.meta.env.DEV || import.meta.env.VITE_ENABLE_LOCAL_WS === 'true';
+    const wsEnabled =
+      persistenceMode === 'hybrid' && (import.meta.env.DEV || import.meta.env.VITE_ENABLE_LOCAL_WS === 'true');
     if (!wsEnabled || !signedIn || !activeCompanyId) return;
     let closed = false;
 
