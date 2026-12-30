@@ -20,7 +20,12 @@ export async function ensureUserProfile(fbUser: User): Promise<FsUserProfile> {
     const ref = doc(db, 'users', fbUser.uid);
     const existing = await getDoc(ref);
     if (existing.exists()) {
-      return existing.data() as FsUserProfile;
+      await updateDoc(ref, {
+        emailVerified: fbUser.emailVerified,
+        lastLoginAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      return (await getDoc(ref)).data() as FsUserProfile;
     }
 
     const email = clampStr(fbUser.email || 'unknown@local', LIMITS.EMAIL_MAX);
@@ -34,6 +39,9 @@ export async function ensureUserProfile(fbUser: User): Promise<FsUserProfile> {
       displayName,
       role: 'founder',
       theme: 'dark',
+      accountStatus: 'active',
+      emailVerified: fbUser.emailVerified,
+      lastLoginAt: serverTimestamp(),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -50,7 +58,12 @@ export async function ensureUserProfile(fbUser: User): Promise<FsUserProfile> {
 }
 
 export async function updateUserPreferences(
-  patch: { displayName?: string; theme?: 'dark' | 'light'; defaultCompanyId?: string },
+  patch: {
+    displayName?: string;
+    theme?: 'dark' | 'light';
+    defaultCompanyId?: string;
+    activeCompanyId?: string;
+  },
 ): Promise<void> {
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('Please sign in first.');
@@ -67,6 +80,9 @@ export async function updateUserPreferences(
     }
     if (patch.defaultCompanyId !== undefined) {
       updateData.defaultCompanyId = clampStr(patch.defaultCompanyId, LIMITS.ID_MAX);
+    }
+    if (patch.activeCompanyId !== undefined) {
+      updateData.activeCompanyId = clampStr(patch.activeCompanyId, LIMITS.ID_MAX);
     }
     await updateDoc(doc(db, 'users', uid), updateData);
   } catch (error) {

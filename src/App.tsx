@@ -11,12 +11,14 @@ import {
   GitBranch,
   HeadphonesIcon,
   LayoutDashboard,
+  MailCheck,
   Megaphone,
   Menu,
   MessageSquare,
   Moon,
   Network,
   Plus,
+  RefreshCw,
   Server,
   Settings,
   Sun,
@@ -26,7 +28,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { auth, authFetch, getAuthToken } from './lib/firebase.ts';
+import { auth, authFetch, getAuthToken, logOut, sendVerification } from './lib/firebase.ts';
 import { ensureUserProfile } from './lib/firestore/index.ts';
 import type { Company, UserProfile, ViewKey } from './types.ts';
 import { AuthLanding } from './components/AuthLanding.tsx';
@@ -82,11 +84,15 @@ export default function App() {
   const [companies, setCompanies] = useState<Company[]>([]);
   const [activeCompanyId, setActiveCompanyId] = useState<number | null>(null);
   const [loadingCompanies, setLoadingCompanies] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [view, setView] = useState<ViewKey>('overview');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [refreshKey, setRefreshKey] = useState(0);
+  const [emailVerified, setEmailVerified] = useState(true);
+  const [verificationMsg, setVerificationMsg] = useState<string | null>(null);
+  const [verificationBusy, setVerificationBusy] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
@@ -102,46 +108,93 @@ export default function App() {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
         setSignedIn(true);
+        setEmailVerified(Boolean(fbUser.emailVerified));
+        setVerificationMsg(null);
         setLoadingCompanies(true);
+        setSessionError(null);
         try {
-          void ensureUserProfile(fbUser).catch((err) =>
-            console.warn('Firestore profile sync skipped:', err instanceof Error ? err.message : err),
-          );
+          if (fbUser.emailVerified) {
+            void ensureUserProfile(fbUser).catch((err) =>
+              console.warn('Firestore profile sync skipped:', err instanceof Error ? err.message : err),
+            );
+          }
           const [meRes, compRes] = await Promise.all([
             authFetch('/api/auth/me'),
             authFetch('/api/companies'),
           ]);
-          const [meJson, compJson] = await Promise.all([meRes.json(), compRes.json()]);
-          if (meRes.ok) setUser(meJson.user);
-          if (compRes.ok) {
-            const list: Company[] = compJson.companies ?? [];
-            setCompanies(list);
-            if (list.length > 0) {
-              setActiveCompanyId(list[0].id);
-              setShowOnboarding(false);
-            } else {
-              setShowOnboarding(true);
+
+          if (meRes.status === 404 || compRes.status === 404) {
+            const verifyRes = await authFetch('/api/auth/verify');
+            if (!verifyRes.ok) {
+              setSessionError('Unable to verify your Firebase ID token on the server. Please sign in again.');
+              return;
             }
+            const verified = (await verifyRes.json().catch(() => ({}))) as {
+              uid?: string;
+              email?: string | null;
+              name?: string | null;
+            };
+            setUser({
+              id: 0,
+              uid: verified.uid || fbUser.uid,
+              email: verified.email || fbUser.email || '',
+              displayName: verified.name || fbUser.displayName || fbUser.email?.split('@')[0] || 'Founder',
+              role: 'founder',
+            });
+            setCompanies([]);
+            setActiveCompanyId(null);
+            setShowOnboarding(true);
+            return;
+          }
+
+          const [meJson, compJson] = await Promise.all([
+            meRes.json().catch(() => ({})),
+            compRes.json().catch(() => ({})),
+          ]);
+          if (!meRes.ok || !compRes.ok) {
+            const msg =
+              (!meRes.ok ? meJson?.error : compJson?.error) ||
+              'Unable to verify your workspace session. Please retry or sign in again.';
+            setSessionError(String(msg));
+            return;
+          }
+          setUser(meJson.user);
+          const list: Company[] = compJson.companies ?? [];
+          setCompanies(list);
+          if (list.length > 0) {
+            setActiveCompanyId(list[0].id);
+            setShowOnboarding(false);
+          } else {
+            setShowOnboarding(true);
           }
         } catch (err) {
           console.error('Failed initial load:', err);
+          setSessionError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to load your workspace. Please retry or sign in again.',
+          );
         } finally {
           setLoadingCompanies(false);
         }
       } else {
         setSignedIn(false);
+        setEmailVerified(true);
+        setVerificationMsg(null);
         setUser(null);
         setCompanies([]);
         setActiveCompanyId(null);
+        setSessionError(null);
       }
       setAuthReady(true);
     });
     return () => unsub();
   }, []);
 
-  // Authenticated WebSocket room subscription for live updates
+  // Authenticated WebSocket room subscription (local Express dev only; Vercel uses Firestore onSnapshot)
   useEffect(() => {
-    if (!signedIn || !activeCompanyId) return;
+    const wsEnabled = import.meta.env.DEV || import.meta.env.VITE_ENABLE_LOCAL_WS === 'true';
+    if (!wsEnabled || !signedIn || !activeCompanyId) return;
     let closed = false;
 
     const connect = async () => {
@@ -196,6 +249,40 @@ export default function App() {
     setCompanies((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
   };
 
+  const handleSendVerification = async () => {
+    setVerificationBusy(true);
+    setVerificationMsg(null);
+    try {
+      await sendVerification();
+      setVerificationMsg('Verification email sent. Check your inbox, then click Refresh status.');
+    } catch (err) {
+      setVerificationMsg(err instanceof Error ? err.message : 'Unable to send verification email right now.');
+    } finally {
+      setVerificationBusy(false);
+    }
+  };
+
+  const handleRefreshVerification = async () => {
+    if (!auth.currentUser) return;
+    setVerificationBusy(true);
+    setVerificationMsg(null);
+    try {
+      await auth.currentUser.reload();
+      await auth.currentUser.getIdToken(true);
+      const verified = Boolean(auth.currentUser.emailVerified);
+      setEmailVerified(verified);
+      if (verified) {
+        void ensureUserProfile(auth.currentUser).catch(() => {});
+      } else {
+        setVerificationMsg('Email is still unverified. Click the link in your inbox, then refresh again.');
+      }
+    } catch (err) {
+      setVerificationMsg(err instanceof Error ? err.message : 'Unable to refresh verification status.');
+    } finally {
+      setVerificationBusy(false);
+    }
+  };
+
   if (!authReady) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B0F1A] text-slate-500 text-sm">
@@ -212,6 +299,37 @@ export default function App() {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B0F1A] text-slate-500 text-sm">
         Preparing founder workspace...
+      </div>
+    );
+  }
+
+  if (sessionError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B0F1A] px-6">
+        <div className="max-w-md w-full rounded-lg border border-rose-500/30 bg-white dark:bg-[#101624] p-6 space-y-4">
+          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            Session verification issue
+          </h2>
+          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            {sessionError}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-3.5 py-2 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+            >
+              Retry session
+            </button>
+            <button
+              type="button"
+              onClick={() => void logOut()}
+              className="px-3.5 py-2 rounded-md border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
       </div>
     );
   }
@@ -363,6 +481,38 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-5 sm:p-8 max-w-[1360px] w-full mx-auto">
+          {!emailVerified && (
+            <div className="mb-6 p-3.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-xs text-amber-900 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <MailCheck className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                  Verify your email address to enable Firestore writes
+                </div>
+                <p className="text-[11px] opacity-90">
+                  Security rules require a verified email claim. {verificationMsg ?? 'Open the verification link sent to your inbox.'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={verificationBusy}
+                  onClick={() => void handleSendVerification()}
+                  className="px-2.5 py-1.5 rounded border border-amber-600/40 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 hover:bg-amber-50 dark:hover:bg-slate-800 font-medium disabled:opacity-60"
+                >
+                  Send verification email
+                </button>
+                <button
+                  type="button"
+                  disabled={verificationBusy}
+                  onClick={() => void handleRefreshVerification()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-medium disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3 h-3 ${verificationBusy ? 'animate-spin' : ''}`} />
+                  Refresh status
+                </button>
+              </div>
+            </div>
+          )}
           {view === 'overview' && (
             <OverviewView
               company={activeCompany}

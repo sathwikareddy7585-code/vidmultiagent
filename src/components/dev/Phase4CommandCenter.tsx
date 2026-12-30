@@ -1,0 +1,510 @@
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Database,
+  Download,
+  Pause,
+  Play,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Wrench,
+  XCircle,
+} from 'lucide-react';
+import { auth, authFetch } from '../../lib/firebase.ts';
+import {
+  appendAuditLog,
+  appendExecutionLog,
+  appendTestResult,
+  createOrSyncCompanyOrganization,
+  createProject as fsCreateProject,
+  createTask as fsCreateTask,
+  recordDecision as fsRecordDecision,
+  recordUsage as fsRecordUsage,
+  requestApproval as fsRequestApproval,
+  saveArtifact as fsSaveArtifact,
+  sendMessage as fsSendMessage,
+} from '../../lib/firestore/index.ts';
+import type { Company } from '../../types.ts';
+import { FieldLabel, PrimaryButton, SecondaryButton, inputClassName } from '../ui.tsx';
+
+const MANDATORY_TEST_NAME = 'TaskFlow Pro Dashboard';
+const MANDATORY_TEST_INSTRUCTION =
+  'Build a professional Task Management Application with a responsive dashboard, Firebase database integration, task creation, task editing, task deletion, task filtering and completion tracking.';
+
+interface CapEntry {
+  key: string;
+  label: string;
+  category: string;
+  status: 'available' | 'limited' | 'unavailable';
+  details: string;
+}
+
+interface CapReport {
+  modelName: string;
+  firebaseProjectId: string;
+  firestoreDatabaseId: string;
+  capabilities: CapEntry[];
+  limitations: string[];
+  lastProbe: { ran: boolean; ok: boolean; durationMs?: number; sample?: string; error?: string; checkedAt?: string };
+}
+
+interface Phase4Task {
+  taskId: string;
+  stageKey: string;
+  title: string;
+  agentName: string;
+  reportingManager: string;
+  dependsOn: string[];
+  state: string;
+  deliverableSummary: string;
+  evidence: string;
+  attemptCount: number;
+}
+
+interface Phase4Action {
+  actionId: string;
+  agentId: string;
+  toolName: string;
+  actionType: string;
+  expectedResult: string;
+  status: string;
+  approvalRequired: boolean;
+}
+
+interface Phase4Run {
+  devProjectId: number;
+  projectName: string;
+  status: string;
+  currentAgent: string | null;
+  modelCallsUsed: number;
+  limits: { maxModelCalls: number };
+  tasks: Phase4Task[];
+  actions: Phase4Action[];
+  decisions: Array<{ title: string; rationale: string; actor: string }>;
+  validationSummary: {
+    passedChecks: number;
+    failedChecks: number;
+    securityStatus: string;
+    securityFindings: number;
+    errors: string[];
+  };
+  errorMessage: string | null;
+}
+
+function capBadge(status: CapEntry['status']) {
+  if (status === 'available') {
+    return (
+      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+        <CheckCircle2 className="w-3 h-3" /> Available
+      </span>
+    );
+  }
+  if (status === 'limited') {
+    return (
+      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+        <AlertTriangle className="w-3 h-3" /> Limited
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-rose-700 dark:text-rose-400">
+      <XCircle className="w-3 h-3" /> Unavailable
+    </span>
+  );
+}
+
+export function Phase4CommandCenter({
+  company,
+  onSelectProject,
+}: {
+  company: Company;
+  onSelectProject?: (devProjectId: number) => void;
+}) {
+  const [caps, setCaps] = useState<CapReport | null>(null);
+  const [toolCount, setToolCount] = useState<number>(0);
+  const [probing, setProbing] = useState(false);
+  const [projectName, setProjectName] = useState(MANDATORY_TEST_NAME);
+  const [instruction, setInstruction] = useState(MANDATORY_TEST_INSTRUCTION);
+  const [techStack, setTechStack] = useState<'react-node-sqlite' | 'react-fastapi-sqlite'>('react-node-sqlite');
+  const [running, setRunning] = useState(false);
+  const [syncingFs, setSyncingFs] = useState(false);
+  const [activeRun, setActiveRun] = useState<Phase4Run | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const loadCaps = async () => {
+    try {
+      const [cRes, tRes] = await Promise.all([
+        authFetch(`/api/companies/${company.id}/phase4/capabilities`),
+        authFetch(`/api/companies/${company.id}/phase4/tools`),
+      ]);
+      if (cRes.ok) setCaps(await cRes.json());
+      if (tRes.ok) {
+        const tj = await tRes.json();
+        setToolCount(tj.count ?? 0);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  useEffect(() => {
+    void loadCaps();
+  }, [company.id]);
+
+  const handleProbeAi = async () => {
+    setProbing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await authFetch(`/api/companies/${company.id}/phase4/probe-ai`, { method: 'POST' });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Probe failed');
+      await loadCaps();
+      setNotice(
+        json.probe?.ok
+          ? `Real Gemini inference verified in ${json.probe.durationMs}ms: ${json.probe.sample}`
+          : `Probe failed: ${json.probe?.error}`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const handleStartRun = async () => {
+    if (projectName.trim().length < 2 || instruction.trim().length < 10) return;
+    setRunning(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await authFetch(`/api/companies/${company.id}/phase4/run`, {
+        method: 'POST',
+        body: JSON.stringify({
+          projectName: projectName.trim(),
+          founderInstruction: instruction.trim(),
+          techStack,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Phase 4 execution failed');
+      const run = json.run as Phase4Run;
+      setActiveRun(run);
+      setNotice(
+        `Phase 4 workflow finished with status "${run.status}" (${run.modelCallsUsed} Gemini call(s), ${run.validationSummary.passedChecks} check(s) passed, ${run.validationSummary.failedChecks} failed, security: ${run.validationSummary.securityStatus}).`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const handleControl = async (action: 'pause' | 'cancel') => {
+    if (!activeRun) return;
+    const res = await authFetch(`/api/companies/${company.id}/phase4/runs/${activeRun.devProjectId}/control`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    });
+    const json = await res.json();
+    if (res.ok && json.run) setActiveRun(json.run);
+  };
+
+  const handleSyncToFirestore = async () => {
+    if (!activeRun || !auth.currentUser) {
+      setError('Sign in with Google and complete a run first to sync to Firestore.');
+      return;
+    }
+    setSyncingFs(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const bRes = await authFetch(
+        `/api/companies/${company.id}/phase4/runs/${activeRun.devProjectId}/firestore-bundle`,
+      );
+      const bJson = await bRes.json();
+      if (!bRes.ok) throw new Error(bJson.error || 'Failed to export Firestore bundle');
+      const b = bJson.bundle;
+
+      const fsCompanyId = `co_pg_${company.id}`;
+      await createOrSyncCompanyOrganization({
+        id: fsCompanyId,
+        name: company.name,
+        industry: company.industry,
+        description: company.description,
+        objectives: company.objectives,
+        initialIdea: company.initialIdea,
+        companySize: company.companySize,
+        operationalPreferences: company.operationalPreferences,
+        goals: company.goals,
+        targetCustomers: company.targetCustomers,
+        workflowStatus: company.workflowStatus,
+      });
+
+      const prj = await fsCreateProject(fsCompanyId, {
+        id: b.project.id,
+        name: b.project.name,
+        description: b.project.description,
+        techStack: b.project.techStack,
+        priority: 'high',
+      });
+
+      for (const t of (b.tasks ?? []).slice(0, 6)) {
+        await fsCreateTask(fsCompanyId, prj.id, {
+          title: t.title,
+          description: t.description,
+          priority: t.priority || 'high',
+        });
+      }
+      for (const a of (b.artifacts ?? []).slice(0, 12)) {
+        await fsSaveArtifact(fsCompanyId, prj.id, {
+          title: a.relPath,
+          artifactType: a.relPath.endsWith('.md') ? 'document' : 'code',
+          path: a.relPath,
+          content: a.contentPreview,
+          version: a.version,
+          createdByName: a.authorAgent,
+        });
+      }
+      for (const tr of (b.testResults ?? []).slice(0, 5)) {
+        await appendTestResult(fsCompanyId, prj.id, {
+          suiteName: tr.suiteName,
+          runType: tr.runType,
+          status: tr.status,
+          passedCount: tr.passedCount,
+          failedCount: tr.failedCount,
+          output: tr.output,
+        });
+      }
+      for (const el of (b.executionLogs ?? []).slice(0, 8)) {
+        await appendExecutionLog(fsCompanyId, prj.id, el);
+      }
+      for (const m of (b.messages ?? []).slice(0, 6)) {
+        await fsSendMessage(fsCompanyId, m);
+      }
+      for (const d of (b.decisions ?? []).slice(0, 3)) {
+        await fsRecordDecision(fsCompanyId, d);
+      }
+      for (const ap of (b.approvals ?? []).slice(0, 2)) {
+        await fsRequestApproval(fsCompanyId, {
+          requestedByType: 'agent',
+          requestedByName: ap.requestedByName,
+          category: ap.category,
+          title: ap.title,
+          description: ap.description,
+        });
+      }
+      for (const u of (b.usage ?? []).slice(0, 6)) {
+        await fsRecordUsage(fsCompanyId, {
+          category: 'ai_call',
+          model: u.model,
+          operation: u.operation,
+          inputChars: u.inputChars,
+          outputChars: u.outputChars,
+          status: u.status,
+        });
+      }
+      await appendAuditLog(fsCompanyId, {
+        actorName: auth.currentUser.displayName || 'Founder',
+        actorType: 'founder',
+        action: 'phase4.synced_to_firestore',
+        entityType: 'project',
+        entityId: prj.id,
+        details: `Synced ${(b.artifacts ?? []).length} artifacts, ${(b.testResults ?? []).length} validation results, and real agent messages.`,
+        level: 'info',
+      });
+
+      setNotice(`Synced real Phase 4 project "${prj.name}", artifacts, logs, tests, decisions, and approvals into Cloud Firestore.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingFs(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Capability Registry Header */}
+      <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#101624] p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Wrench className="w-4 h-4 text-indigo-500" />
+              Phase 4 Autonomous AI Agent Execution Engine
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {toolCount} real RBAC-validated tools · Quota-Smart Native Mode (≤6 Gemini calls/run) · Zero external API keys required.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <SecondaryButton onClick={() => void loadCaps()}>
+              <RefreshCw className="w-3.5 h-3.5" /> Refresh
+            </SecondaryButton>
+            <SecondaryButton onClick={() => void handleProbeAi()} disabled={probing}>
+              <Sparkles className="w-3.5 h-3.5" /> {probing ? 'Probing AI…' : 'Probe Live Gemini'}
+            </SecondaryButton>
+          </div>
+        </div>
+
+        {caps && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {caps.capabilities.slice(0, 9).map((c) => (
+              <div key={c.key} className="rounded border border-slate-200 dark:border-slate-800 px-3 py-2 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-200 truncate">{c.label}</span>
+                  {capBadge(c.status)}
+                </div>
+                <p className="text-[10px] text-slate-500 leading-snug">{c.details}</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {error && (
+        <div className="rounded-md border border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="rounded-md border border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-300">
+          {notice}
+        </div>
+      )}
+
+      {/* Founder Command Center Launcher */}
+      <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#101624] p-5 space-y-4">
+        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Founder Command Center</h3>
+        <div className="grid sm:grid-cols-3 gap-4">
+          <div className="sm:col-span-2">
+            <FieldLabel>Product Name</FieldLabel>
+            <input className={inputClassName} value={projectName} onChange={(e) => setProjectName(e.target.value)} />
+          </div>
+          <div>
+            <FieldLabel>Target Stack</FieldLabel>
+            <select
+              className={inputClassName}
+              value={techStack}
+              onChange={(e) => setTechStack(e.target.value as 'react-node-sqlite' | 'react-fastapi-sqlite')}
+            >
+              <option value="react-node-sqlite">React + Node 22 + Firebase/Store (Native tests)</option>
+              <option value="react-fastapi-sqlite">React + FastAPI + SQLite (Local ZIP deploy)</option>
+            </select>
+          </div>
+        </div>
+        <div>
+          <FieldLabel>Founder Directive</FieldLabel>
+          <textarea
+            rows={3}
+            className={inputClassName}
+            value={instruction}
+            onChange={(e) => setInstruction(e.target.value)}
+          />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span className="text-[11px] text-slate-500">
+            Executes real chain: CEO → PM → CTO → Database Engineer → Frontend Developer → QA → Security → DevOps/Approval.
+          </span>
+          <div className="flex items-center gap-2">
+            {activeRun && running && (
+              <>
+                <SecondaryButton onClick={() => void handleControl('pause')}>
+                  <Pause className="w-3.5 h-3.5" /> Pause
+                </SecondaryButton>
+                <SecondaryButton onClick={() => void handleControl('cancel')}>
+                  Cancel
+                </SecondaryButton>
+              </>
+            )}
+            <PrimaryButton onClick={() => void handleStartRun()} disabled={running}>
+              <Play className="w-3.5 h-3.5" />
+              {running ? 'Agents executing…' : 'Start autonomous build'}
+            </PrimaryButton>
+          </div>
+        </div>
+      </div>
+
+      {/* Live Execution Results */}
+      {activeRun && (
+        <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#101624] p-5 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {activeRun.projectName} · Status: <span className="uppercase font-mono text-indigo-500">{activeRun.status}</span>
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Gemini calls: {activeRun.modelCallsUsed}/{activeRun.limits.maxModelCalls} · Validation:{' '}
+                {activeRun.validationSummary.passedChecks} passed, {activeRun.validationSummary.failedChecks} failed · Security:{' '}
+                {activeRun.validationSummary.securityStatus}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {onSelectProject && (
+                <SecondaryButton onClick={() => onSelectProject(activeRun.devProjectId)}>
+                  Open Workspace Files
+                </SecondaryButton>
+              )}
+              <a
+                href={`/api/companies/${company.id}/dev-projects/${activeRun.devProjectId}/export.zip`}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <Download className="w-3.5 h-3.5" /> Download ZIP
+              </a>
+              <PrimaryButton onClick={() => void handleSyncToFirestore()} disabled={syncingFs}>
+                <Database className="w-3.5 h-3.5" />
+                {syncingFs ? 'Syncing…' : 'Sync Run to Firestore'}
+              </PrimaryButton>
+            </div>
+          </div>
+
+          {/* Task State Machine Table */}
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                  <th className="py-2 pr-3 font-medium">Agent</th>
+                  <th className="py-2 pr-3 font-medium">Task</th>
+                  <th className="py-2 pr-3 font-medium">State</th>
+                  <th className="py-2 pr-3 font-medium">Evidence</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/60">
+                {activeRun.tasks.map((t) => (
+                  <tr key={t.taskId}>
+                    <td className="py-2 pr-3 font-medium text-slate-800 dark:text-slate-200 whitespace-nowrap">{t.agentName}</td>
+                    <td className="py-2 pr-3 text-slate-600 dark:text-slate-300">{t.title}</td>
+                    <td className="py-2 pr-3 font-mono text-[11px] text-indigo-600 dark:text-indigo-400 whitespace-nowrap">{t.state}</td>
+                    <td className="py-2 pr-3 text-slate-500 truncate max-w-xs">{t.evidence || t.deliverableSummary || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Structured Action Audit */}
+          <div className="space-y-2 border-t border-slate-200 dark:border-slate-800 pt-4">
+            <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+              Validated Tool Actions Executed ({activeRun.actions.length})
+            </h4>
+            <div className="max-h-48 overflow-y-auto grid sm:grid-cols-2 gap-1.5">
+              {activeRun.actions.slice(-20).map((a) => (
+                <div key={a.actionId} className="text-[11px] rounded border border-slate-200 dark:border-slate-800 px-2.5 py-1.5 flex items-center justify-between gap-2">
+                  <span className="font-mono text-slate-700 dark:text-slate-300 truncate">
+                    {a.agentId}: {a.toolName}
+                  </span>
+                  <span className={`font-mono text-[10px] shrink-0 ${a.status === 'completed' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                    {a.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

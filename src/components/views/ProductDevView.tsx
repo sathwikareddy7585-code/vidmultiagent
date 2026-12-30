@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Code2, Cpu, Play, Plus } from 'lucide-react';
+import { Code2, Cpu, Play, Plus, Sparkles } from 'lucide-react';
 import { authFetch } from '../../lib/firebase.ts';
 import type { Artifact, Company, DevProject, ExecutionCapabilities } from '../../types.ts';
+import { Phase4CommandCenter } from '../dev/Phase4CommandCenter.tsx';
 import { WorkspacePanel } from '../dev/WorkspacePanel.tsx';
 import {
   EmptyState,
@@ -15,7 +16,7 @@ import {
 } from '../ui.tsx';
 
 export function ProductDevView({ company, refreshKey = 0 }: { company: Company; refreshKey?: number }) {
-  const [section, setSection] = useState<'autonomous' | 'artifacts'>('autonomous');
+  const [section, setSection] = useState<'phase4' | 'autonomous' | 'artifacts'>('phase4');
 
   // Autonomous engine state
   const [devProjects, setDevProjects] = useState<DevProject[]>([]);
@@ -144,7 +145,19 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
       />
 
       {/* Mode Switch */}
-      <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-900 rounded-lg w-fit">
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-900 rounded-lg w-fit">
+        <button
+          type="button"
+          onClick={() => setSection('phase4')}
+          className={`px-3 py-1.5 text-xs font-medium rounded-md inline-flex items-center gap-1.5 transition-colors ${
+            section === 'phase4'
+              ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+          }`}
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          Phase 4 Execution Engine
+        </button>
         <button
           type="button"
           onClick={() => setSection('autonomous')}
@@ -170,6 +183,17 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
           Engineering Artifacts
         </button>
       </div>
+
+      {section === 'phase4' && (
+        <Phase4CommandCenter
+          company={company}
+          onSelectProject={(id) => {
+            setSection('autonomous');
+            setSelectedDevProjectId(id);
+            void loadDevProjects();
+          }}
+        />
+      )}
 
       {section === 'autonomous' && (
         <div className="space-y-6">

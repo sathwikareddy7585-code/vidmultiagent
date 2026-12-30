@@ -10,6 +10,10 @@ export interface FsUserProfile {
   role: 'founder' | 'member';
   theme: 'dark' | 'light';
   defaultCompanyId?: string;
+  activeCompanyId?: string;
+  accountStatus?: 'active' | 'suspended';
+  emailVerified?: boolean;
+  lastLoginAt?: FsTimestamp;
   createdAt: FsTimestamp;
   updatedAt: FsTimestamp;
 }
@@ -37,7 +41,7 @@ export interface FsCompanyMember {
   userId: string;
   companyId: string;
   displayName: string;
-  role: 'founder' | 'admin' | 'member' | 'viewer';
+  role: 'founder' | 'admin' | 'manager' | 'member' | 'viewer';
   status: 'active' | 'revoked';
   createdAt: FsTimestamp;
   updatedAt: FsTimestamp;
@@ -296,13 +300,16 @@ export interface FirebaseReadinessCheck {
   key:
     | 'config'
     | 'auth'
+    | 'authorized_domain'
     | 'firestore_connection'
     | 'company_initialized'
     | 'security_rules'
+    | 'app_check'
     | 'agents_ready'
     | 'projects_ready'
     | 'native_ai'
-    | 'native_execution';
+    | 'native_execution'
+    | 'vercel_readiness';
   label: string;
   status: 'ready' | 'limited' | 'pending' | 'unavailable';
   summary: string;

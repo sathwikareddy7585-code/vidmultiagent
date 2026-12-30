@@ -3,7 +3,7 @@ import { resolveActiveAiProvider } from './aiProvider.ts';
 import { generateOllamaStructuredJSON } from './ollamaClient.ts';
 
 const MODEL_NAME = 'gemini-helium';
-const DEFAULT_TIMEOUT_MS = 45000;
+const DEFAULT_TIMEOUT_MS = 90000;
 const MAX_RETRIES = 2;
 
 let cachedClient: GoogleGenAI | null = null;
@@ -114,6 +114,7 @@ export interface StructuredGeminiOptions {
   schema: Record<string, unknown>;
   thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
   timeoutMs?: number;
+  maxRetries?: number;
   label?: string;
 }
 
@@ -147,7 +148,9 @@ export async function generateStructuredJSON<T>(
   const startedAt = Date.now();
   let lastError: unknown;
 
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+  const maxRetries = options.maxRetries ?? MAX_RETRIES;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       const interaction = await withTimeout(
         ai.interactions.create({
@@ -201,7 +204,7 @@ export async function generateStructuredJSON<T>(
       ) {
         break;
       }
-      if (attempt < MAX_RETRIES) {
+      if (attempt < maxRetries) {
         const delay = 600 * Math.pow(2, attempt);
         await new Promise((r) => setTimeout(r, delay));
       }

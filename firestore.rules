@@ -69,7 +69,7 @@ service cloud.firestore {
       return isSignedIn() &&
         exists(memberPath(companyId, request.auth.uid)) &&
         get(memberPath(companyId, request.auth.uid)).data.status == 'active' &&
-        (get(memberPath(companyId, request.auth.uid)).data.role in ['founder', 'admin', 'member']);
+        (get(memberPath(companyId, request.auth.uid)).data.role in ['founder', 'admin', 'manager', 'member']);
     }
 
     function isCompanyOwnerDoc(companyId) {
@@ -87,6 +87,10 @@ service cloud.firestore {
         data.role in ['founder', 'member'] &&
         data.theme in ['dark', 'light'] &&
         (!('defaultCompanyId' in data) || data.defaultCompanyId == null || (data.defaultCompanyId is string && data.defaultCompanyId.size() <= 128 && data.defaultCompanyId.matches('^[a-zA-Z0-9_\\-]*$'))) &&
+        (!('activeCompanyId' in data) || data.activeCompanyId == null || (data.activeCompanyId is string && data.activeCompanyId.size() <= 128 && data.activeCompanyId.matches('^[a-zA-Z0-9_\\-]*$'))) &&
+        (!('accountStatus' in data) || data.accountStatus in ['active', 'suspended']) &&
+        (!('emailVerified' in data) || data.emailVerified is bool) &&
+        (!('lastLoginAt' in data) || data.lastLoginAt is timestamp) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -114,7 +118,7 @@ service cloud.firestore {
       return isValidId(data.userId) &&
         isValidId(data.companyId) &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
-        data.role in ['founder', 'admin', 'member', 'viewer'] &&
+        data.role in ['founder', 'admin', 'manager', 'member', 'viewer'] &&
         data.status in ['active', 'revoked'] &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -384,9 +388,10 @@ service cloud.firestore {
         request.auth.uid == userId &&
         isValidUserProfile(incoming()) &&
         incoming().keys().hasAll(['uid', 'email', 'displayName', 'role', 'theme', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'theme', 'defaultCompanyId', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'theme', 'defaultCompanyId', 'activeCompanyId', 'accountStatus', 'emailVerified', 'lastLoginAt', 'createdAt', 'updatedAt']) &&
         incoming().uid == request.auth.uid &&
         incoming().role == 'founder' &&
+        (!('accountStatus' in incoming()) || incoming().accountStatus == 'active') &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
@@ -399,7 +404,7 @@ service cloud.firestore {
         incoming().role == existing().role &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'theme', 'defaultCompanyId', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'theme', 'defaultCompanyId', 'activeCompanyId', 'emailVerified', 'lastLoginAt', 'updatedAt']);
 
       allow delete: if false;
     }
@@ -746,6 +751,303 @@ service cloud.firestore {
 
           allow update, delete: if false;
         }
+
+        // ---------- Requirements ----------
+        match /requirements/{requirementId} {
+          allow get: if isSignedIn() && isValidId(companyId) && isValidId(projectId) && isValidId(requirementId) && isActiveMember(companyId);
+          allow list: if isSignedIn() && isActiveMember(companyId);
+
+          allow create: if isVerified() &&
+            isValidId(companyId) &&
+            isValidId(projectId) &&
+            isValidId(requirementId) &&
+            isCompanyContributor(companyId) &&
+            exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(projectId)) &&
+            incoming().keys().hasAll(['id', 'companyId', 'projectId', 'ownerId', 'title', 'priority', 'status', 'createdAt', 'updatedAt']) &&
+            incoming().keys().hasOnly(['id', 'companyId', 'projectId', 'ownerId', 'title', 'description', 'priority', 'status', 'createdAt', 'updatedAt']) &&
+            incoming().id == requirementId &&
+            incoming().companyId == companyId &&
+            incoming().projectId == projectId &&
+            incoming().ownerId == request.auth.uid &&
+            incoming().title is string && incoming().title.size() >= 2 && incoming().title.size() <= 200 &&
+            isOptionalString(incoming(), 'description', 4000) &&
+            incoming().priority in ['low', 'medium', 'high', 'critical'] &&
+            incoming().status in ['draft', 'approved', 'implemented', 'deferred'] &&
+            incoming().createdAt == request.time &&
+            incoming().updatedAt == request.time;
+
+          allow update: if isVerified() &&
+            isValidId(companyId) &&
+            isValidId(projectId) &&
+            isValidId(requirementId) &&
+            isCompanyContributor(companyId) &&
+            incoming().id == existing().id &&
+            incoming().companyId == existing().companyId &&
+            incoming().projectId == existing().projectId &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            incoming().priority in ['low', 'medium', 'high', 'critical'] &&
+            incoming().status in ['draft', 'approved', 'implemented', 'deferred'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'priority', 'status', 'updatedAt']);
+
+          allow delete: if false;
+        }
+
+        // ---------- Milestones ----------
+        match /milestones/{milestoneId} {
+          allow get: if isSignedIn() && isValidId(companyId) && isValidId(projectId) && isValidId(milestoneId) && isActiveMember(companyId);
+          allow list: if isSignedIn() && isActiveMember(companyId);
+
+          allow create: if isVerified() &&
+            isValidId(companyId) &&
+            isValidId(projectId) &&
+            isValidId(milestoneId) &&
+            isCompanyContributor(companyId) &&
+            exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(projectId)) &&
+            incoming().keys().hasAll(['id', 'companyId', 'projectId', 'ownerId', 'title', 'status', 'progress', 'createdAt', 'updatedAt']) &&
+            incoming().keys().hasOnly(['id', 'companyId', 'projectId', 'ownerId', 'title', 'status', 'progress', 'targetDate', 'createdAt', 'updatedAt']) &&
+            incoming().id == milestoneId &&
+            incoming().companyId == companyId &&
+            incoming().projectId == projectId &&
+            incoming().ownerId == request.auth.uid &&
+            incoming().title is string && incoming().title.size() >= 2 && incoming().title.size() <= 200 &&
+            incoming().status in ['pending', 'in_progress', 'completed', 'blocked'] &&
+            incoming().progress is number && incoming().progress >= 0 && incoming().progress <= 100 &&
+            isOptionalString(incoming(), 'targetDate', 40) &&
+            incoming().createdAt == request.time &&
+            incoming().updatedAt == request.time;
+
+          allow update: if isVerified() &&
+            isValidId(companyId) &&
+            isValidId(projectId) &&
+            isValidId(milestoneId) &&
+            isCompanyContributor(companyId) &&
+            incoming().id == existing().id &&
+            incoming().companyId == existing().companyId &&
+            incoming().projectId == existing().projectId &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            incoming().status in ['pending', 'in_progress', 'completed', 'blocked'] &&
+            incoming().progress is number && incoming().progress >= 0 && incoming().progress <= 100 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'status', 'progress', 'targetDate', 'updatedAt']);
+
+          allow delete: if false;
+        }
+
+        // ---------- Workflow Steps ----------
+        match /workflow_steps/{stepId} {
+          allow get: if isSignedIn() && isValidId(companyId) && isValidId(projectId) && isValidId(stepId) && isActiveMember(companyId);
+          allow list: if isSignedIn() && isActiveMember(companyId);
+
+          allow create: if isVerified() &&
+            isValidId(companyId) &&
+            isValidId(projectId) &&
+            isValidId(stepId) &&
+            isCompanyContributor(companyId) &&
+            exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(projectId)) &&
+            incoming().keys().hasAll(['id', 'companyId', 'projectId', 'ownerId', 'workflowId', 'stepKey', 'status', 'attemptCount', 'createdAt', 'updatedAt']) &&
+            incoming().keys().hasOnly(['id', 'companyId', 'projectId', 'ownerId', 'workflowId', 'stepKey', 'assignedAgent', 'status', 'attemptCount', 'checkpoint', 'errorMessage', 'leaseHolder', 'leaseExpiresAt', 'createdAt', 'updatedAt']) &&
+            incoming().id == stepId &&
+            incoming().companyId == companyId &&
+            incoming().projectId == projectId &&
+            incoming().ownerId == request.auth.uid &&
+            isValidId(incoming().workflowId) &&
+            incoming().stepKey is string && incoming().stepKey.size() >= 2 && incoming().stepKey.size() <= 80 &&
+            incoming().status in ['pending', 'running', 'review', 'completed', 'failed', 'paused', 'cancelled'] &&
+            incoming().attemptCount is number && incoming().attemptCount >= 0 && incoming().attemptCount <= 20 &&
+            isOptionalString(incoming(), 'assignedAgent', 120) &&
+            isOptionalString(incoming(), 'checkpoint', 8000) &&
+            isOptionalString(incoming(), 'errorMessage', 2000) &&
+            isOptionalString(incoming(), 'leaseHolder', 128) &&
+            incoming().createdAt == request.time &&
+            incoming().updatedAt == request.time;
+
+          allow update: if isVerified() &&
+            isValidId(companyId) &&
+            isValidId(projectId) &&
+            isValidId(stepId) &&
+            isCompanyContributor(companyId) &&
+            incoming().id == existing().id &&
+            incoming().companyId == existing().companyId &&
+            incoming().projectId == existing().projectId &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().workflowId == existing().workflowId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            incoming().status in ['pending', 'running', 'review', 'completed', 'failed', 'paused', 'cancelled'] &&
+            incoming().attemptCount is number && incoming().attemptCount >= 0 && incoming().attemptCount <= 20 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['assignedAgent', 'status', 'attemptCount', 'checkpoint', 'errorMessage', 'leaseHolder', 'leaseExpiresAt', 'updatedAt']);
+
+          allow delete: if false;
+        }
+
+        // ---------- Artifact Versions (immutable append-only) ----------
+        match /artifact_versions/{versionId} {
+          allow get: if isSignedIn() && isValidId(companyId) && isValidId(projectId) && isValidId(versionId) && isActiveMember(companyId);
+          allow list: if isSignedIn() && isActiveMember(companyId);
+
+          allow create: if isVerified() &&
+            isValidId(companyId) &&
+            isValidId(projectId) &&
+            isValidId(versionId) &&
+            isCompanyContributor(companyId) &&
+            exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(projectId)) &&
+            incoming().keys().hasAll(['id', 'companyId', 'projectId', 'ownerId', 'artifactId', 'version', 'createdAt']) &&
+            incoming().keys().hasOnly(['id', 'companyId', 'projectId', 'ownerId', 'artifactId', 'version', 'contentPreview', 'changeSummary', 'authorName', 'createdAt']) &&
+            incoming().id == versionId &&
+            incoming().companyId == companyId &&
+            incoming().projectId == projectId &&
+            incoming().ownerId == request.auth.uid &&
+            isValidId(incoming().artifactId) &&
+            incoming().version is number && incoming().version >= 1 &&
+            isOptionalString(incoming(), 'contentPreview', 64000) &&
+            isOptionalString(incoming(), 'changeSummary', 500) &&
+            isOptionalString(incoming(), 'authorName', 120) &&
+            incoming().createdAt == request.time;
+
+          allow update, delete: if false;
+        }
+
+        // ---------- Project Reviews (append-only) ----------
+        match /reviews/{reviewId} {
+          allow get: if isSignedIn() && isValidId(companyId) && isValidId(projectId) && isValidId(reviewId) && isActiveMember(companyId);
+          allow list: if isSignedIn() && isActiveMember(companyId);
+
+          allow create: if isVerified() &&
+            isValidId(companyId) &&
+            isValidId(projectId) &&
+            isValidId(reviewId) &&
+            isCompanyContributor(companyId) &&
+            exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(projectId)) &&
+            incoming().keys().hasAll(['id', 'companyId', 'projectId', 'ownerId', 'reviewType', 'reviewerName', 'status', 'summary', 'createdAt']) &&
+            incoming().keys().hasOnly(['id', 'companyId', 'projectId', 'ownerId', 'reviewType', 'reviewerName', 'status', 'summary', 'createdAt']) &&
+            incoming().id == reviewId &&
+            incoming().companyId == companyId &&
+            incoming().projectId == projectId &&
+            incoming().ownerId == request.auth.uid &&
+            incoming().reviewType in ['qa', 'security', 'architecture', 'executive'] &&
+            incoming().reviewerName is string && incoming().reviewerName.size() >= 1 && incoming().reviewerName.size() <= 120 &&
+            incoming().status in ['passed', 'changes_requested', 'blocked'] &&
+            incoming().summary is string && incoming().summary.size() >= 1 && incoming().summary.size() <= 4000 &&
+            incoming().createdAt == request.time;
+
+          allow update, delete: if false;
+        }
+      }
+
+      // ---------- Agent Sessions ----------
+      match /agent_sessions/{sessionId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(sessionId) && isActiveMember(companyId);
+        allow list: if isSignedIn() && isActiveMember(companyId);
+
+        allow create: if isVerified() &&
+          isValidId(companyId) &&
+          isValidId(sessionId) &&
+          isCompanyContributor(companyId) &&
+          incoming().keys().hasAll(['id', 'companyId', 'ownerId', 'agentId', 'status', 'messageCount', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['id', 'companyId', 'ownerId', 'agentId', 'projectId', 'contextSummary', 'status', 'messageCount', 'createdAt', 'updatedAt']) &&
+          incoming().id == sessionId &&
+          incoming().companyId == companyId &&
+          incoming().ownerId == request.auth.uid &&
+          isValidId(incoming().agentId) &&
+          isOptionalString(incoming(), 'projectId', 128) &&
+          isOptionalString(incoming(), 'contextSummary', 8000) &&
+          incoming().status in ['active', 'idle', 'closed'] &&
+          incoming().messageCount is number && incoming().messageCount >= 0 && incoming().messageCount <= 5000 &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isVerified() &&
+          isValidId(companyId) &&
+          isValidId(sessionId) &&
+          isCompanyContributor(companyId) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().agentId == existing().agentId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().status in ['active', 'idle', 'closed'] &&
+          incoming().messageCount is number && incoming().messageCount >= 0 && incoming().messageCount <= 5000 &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['contextSummary', 'status', 'messageCount', 'updatedAt']);
+
+        allow delete: if false;
+      }
+
+      // ---------- Company Policies (Founder/Admin write) ----------
+      match /policies/{policyId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(policyId) && isActiveMember(companyId);
+        allow list: if isSignedIn() && isActiveMember(companyId);
+
+        allow create: if isVerified() &&
+          isValidId(companyId) &&
+          isValidId(policyId) &&
+          isCompanyAdminOrFounder(companyId) &&
+          incoming().keys().hasAll(['id', 'companyId', 'ownerId', 'key', 'title', 'enforcement', 'enabled', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['id', 'companyId', 'ownerId', 'key', 'title', 'description', 'enforcement', 'enabled', 'createdAt', 'updatedAt']) &&
+          incoming().id == policyId &&
+          incoming().companyId == companyId &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().key is string && incoming().key.size() >= 2 && incoming().key.size() <= 80 &&
+          incoming().title is string && incoming().title.size() >= 2 && incoming().title.size() <= 160 &&
+          isOptionalString(incoming(), 'description', 2000) &&
+          incoming().enforcement in ['mandatory', 'advisory'] &&
+          incoming().enabled is bool &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isVerified() &&
+          isValidId(companyId) &&
+          isValidId(policyId) &&
+          isCompanyAdminOrFounder(companyId) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().key == existing().key &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().enforcement in ['mandatory', 'advisory'] &&
+          incoming().enabled is bool &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'enforcement', 'enabled', 'updatedAt']);
+
+        allow delete: if false;
+      }
+
+      // ---------- Company Settings (Founder/Admin write) ----------
+      match /settings/{settingId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(settingId) && isActiveMember(companyId);
+        allow list: if isSignedIn() && isActiveMember(companyId);
+
+        allow create: if isVerified() &&
+          isValidId(companyId) &&
+          isValidId(settingId) &&
+          isCompanyAdminOrFounder(companyId) &&
+          incoming().keys().hasAll(['id', 'companyId', 'ownerId', 'settingKey', 'valueJson', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['id', 'companyId', 'ownerId', 'settingKey', 'valueJson', 'createdAt', 'updatedAt']) &&
+          incoming().id == settingId &&
+          incoming().companyId == companyId &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().settingKey is string && incoming().settingKey.size() >= 2 && incoming().settingKey.size() <= 80 &&
+          incoming().valueJson is string && incoming().valueJson.size() <= 8000 &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isVerified() &&
+          isValidId(companyId) &&
+          isValidId(settingId) &&
+          isCompanyAdminOrFounder(companyId) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().settingKey == existing().settingKey &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().valueJson is string && incoming().valueJson.size() <= 8000 &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['valueJson', 'updatedAt']);
+
+        allow delete: if false;
       }
 
       // ---------- Messages ----------

@@ -88,6 +88,14 @@ import { probeWorkerHealth } from './src/server/executionProviders.ts';
 import { saveLocalAiSettings } from './src/server/hardwareConfig.ts';
 import { checkOllamaStatus, pullOllamaModel } from './src/server/ollamaClient.ts';
 import { runQuotaSmartNativeBuild } from './src/server/nativeCompactPipeline.ts';
+import { buildCapabilityRegistry, runLiveNativeAiProbe } from './src/server/capabilityRegistry.ts';
+import { listPhase4ToolsMetadata } from './src/server/agentRuntimeTools.ts';
+import {
+  buildPhase4FirestoreBundle,
+  controlPhase4Run,
+  getPhase4RunState,
+  startPhase4AutonomousRun,
+} from './src/server/agentRuntimeEngine.ts';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -1824,6 +1832,132 @@ app.post('/api/companies/:companyId/dev-projects/:devProjectId/run-native', requ
     });
   } catch (error) {
     sendError(res, error, 'Failed to launch quota-smart native build');
+  }
+});
+
+// ---------- PHASE 4: REAL AUTONOMOUS AI AGENT EXECUTION ENGINE ----------
+app.get('/api/companies/:companyId/phase4/capabilities', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const report = await buildCapabilityRegistry();
+    res.json(report);
+  } catch (error) {
+    sendError(res, error, 'Failed to load capability registry');
+  }
+});
+
+app.post('/api/companies/:companyId/phase4/probe-ai', requireAuth, aiLimiter, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const probe = await runLiveNativeAiProbe();
+    res.json({ probe });
+  } catch (error) {
+    sendError(res, error, 'Live AI probe failed');
+  }
+});
+
+app.get('/api/companies/:companyId/phase4/tools', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const tools = listPhase4ToolsMetadata();
+    res.json({ count: tools.length, tools });
+  } catch (error) {
+    sendError(res, error, 'Failed to list Phase 4 tools');
+  }
+});
+
+app.post('/api/companies/:companyId/phase4/run', requireAuth, aiLimiter, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const schema = z.object({
+      projectName: z.string().min(2).max(120),
+      founderInstruction: z.string().min(10).max(4000),
+      techStack: z.enum(['react-node-sqlite', 'react-fastapi-sqlite']).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please provide a project name and Founder instruction (10+ characters).' });
+      return;
+    }
+    const state = await startPhase4AutonomousRun({
+      companyId: ctx.company.id,
+      projectName: parsed.data.projectName,
+      founderInstruction: parsed.data.founderInstruction,
+      techStack: parsed.data.techStack ?? 'react-node-sqlite',
+    });
+    res.status(201).json({ run: state });
+  } catch (error) {
+    sendError(res, error, 'Phase 4 autonomous execution failed');
+  }
+});
+
+app.get('/api/companies/:companyId/phase4/runs/:devProjectId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid project ID' });
+      return;
+    }
+    const cached = getPhase4RunState(devProjectId);
+    if (cached && cached.companyId === ctx.company.id) {
+      res.json({ run: cached });
+      return;
+    }
+    const snap = await getDevProjectSnapshot(ctx.company.id, devProjectId);
+    if (!snap) {
+      res.status(404).json({ error: 'Run not found' });
+      return;
+    }
+    res.json({ snapshot: snap });
+  } catch (error) {
+    sendError(res, error, 'Failed to fetch Phase 4 run');
+  }
+});
+
+app.post('/api/companies/:companyId/phase4/runs/:devProjectId/control', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    const action = req.body?.action;
+    if (!devProjectId || (action !== 'pause' && action !== 'cancel')) {
+      res.status(400).json({ error: 'Invalid control request (action must be pause or cancel).' });
+      return;
+    }
+    const updated = controlPhase4Run(devProjectId, action);
+    if (!updated || updated.companyId !== ctx.company.id) {
+      res.status(404).json({ error: 'Active Phase 4 run not found in runtime memory.' });
+      return;
+    }
+    res.json({ run: updated });
+  } catch (error) {
+    sendError(res, error, 'Failed to control Phase 4 run');
+  }
+});
+
+app.get('/api/companies/:companyId/phase4/runs/:devProjectId/firestore-bundle', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ctx = await resolveCompany(req, res);
+    if (!ctx) return;
+    const devProjectId = parseId(req.params.devProjectId);
+    if (!devProjectId) {
+      res.status(400).json({ error: 'Invalid project ID' });
+      return;
+    }
+    const bundle = await buildPhase4FirestoreBundle(ctx.company.id, devProjectId);
+    if (!bundle) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    res.json({ bundle });
+  } catch (error) {
+    sendError(res, error, 'Failed to build Firestore sync bundle');
   }
 });
 

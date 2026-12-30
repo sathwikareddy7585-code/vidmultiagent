@@ -1,21 +1,269 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  browserPopupRedirectResolver,
+  createUserWithEmailAndPassword,
+  getAuth,
+  GoogleAuthProvider,
+  reauthenticateWithPopup,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  setPersistence,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  type UserCredential,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  getCurrentHostname,
+  getFirebaseAuthConsoleUrl,
+  isHostnameAuthorized,
+  validateFirebaseConfigShape,
+} from './firebaseAuthErrors.ts';
 
-const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
-export const auth = getAuth(app);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const googleAuthProvider = new GoogleAuthProvider();
-export const firebaseMeta = {
-  projectId: firebaseConfig.projectId,
-  authDomain: firebaseConfig.authDomain,
-  firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
-  storageBucket: firebaseConfig.storageBucket,
+const rawEnv = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : ({} as ImportMetaEnv);
+
+const resolvedFirebaseConfig = {
+  apiKey: rawEnv.VITE_FIREBASE_API_KEY?.trim() || firebaseConfig.apiKey,
+  authDomain: rawEnv.VITE_FIREBASE_AUTH_DOMAIN?.trim() || firebaseConfig.authDomain,
+  projectId: rawEnv.VITE_FIREBASE_PROJECT_ID?.trim() || firebaseConfig.projectId,
+  storageBucket: rawEnv.VITE_FIREBASE_STORAGE_BUCKET?.trim() || firebaseConfig.storageBucket,
+  messagingSenderId: rawEnv.VITE_FIREBASE_MESSAGING_SENDER_ID?.trim() || firebaseConfig.messagingSenderId,
+  appId: rawEnv.VITE_FIREBASE_APP_ID?.trim() || firebaseConfig.appId,
+  firestoreDatabaseId:
+    rawEnv.VITE_FIREBASE_FIRESTORE_DATABASE_ID?.trim() || firebaseConfig.firestoreDatabaseId,
 };
 
-export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
+export const firebaseConfigValidation = validateFirebaseConfigShape(
+  resolvedFirebaseConfig as unknown as Record<string, unknown>,
+);
+
+if (!firebaseConfigValidation.valid) {
+  console.error(
+    'Firebase configuration is missing required fields:',
+    firebaseConfigValidation.missingFields.join(', '),
+  );
+}
+
+const app = getApps().length ? getApp() : initializeApp(resolvedFirebaseConfig);
+export const auth = getAuth(app);
+export const db = getFirestore(app, resolvedFirebaseConfig.firestoreDatabaseId);
+export const googleAuthProvider = new GoogleAuthProvider();
+googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
+
+export const firebaseMeta = {
+  projectId: resolvedFirebaseConfig.projectId,
+  authDomain: resolvedFirebaseConfig.authDomain,
+  firestoreDatabaseId: resolvedFirebaseConfig.firestoreDatabaseId,
+  storageBucket: resolvedFirebaseConfig.storageBucket,
+  authConsoleUrl: getFirebaseAuthConsoleUrl(resolvedFirebaseConfig.projectId),
+};
+
+// Persist authenticated sessions across page reloads when browser storage is permitted
+const persistenceReady = setPersistence(auth, browserLocalPersistence).catch((err) => {
+  console.warn('Browser local auth persistence unavailable; falling back to default:', err);
+});
+
+let pendingSignIn: Promise<UserCredential> | null = null;
+
+export const signInWithGoogle = async (): Promise<UserCredential> => {
+  await persistenceReady;
+  if (pendingSignIn) return pendingSignIn;
+  pendingSignIn = signInWithPopup(auth, googleAuthProvider, browserPopupRedirectResolver).finally(
+    () => {
+      pendingSignIn = null;
+    },
+  );
+  return pendingSignIn;
+};
+
+export const signInWithEmail = async (email: string, password: string): Promise<UserCredential> => {
+  await persistenceReady;
+  return signInWithEmailAndPassword(auth, email.trim(), password);
+};
+
+export const registerWithEmail = async (
+  email: string,
+  password: string,
+  displayName: string,
+): Promise<UserCredential> => {
+  await persistenceReady;
+  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  if (displayName.trim()) {
+    await updateProfile(cred.user, { displayName: displayName.trim().slice(0, 120) });
+  }
+  await sendEmailVerification(cred.user);
+  return cred;
+};
+
+export const sendPasswordReset = (email: string) => sendPasswordResetEmail(auth, email.trim());
+
+export const sendVerification = () => {
+  if (!auth.currentUser) throw new Error('Please sign in first.');
+  return sendEmailVerification(auth.currentUser);
+};
+
+export const reauthenticateWithGoogle = () => {
+  if (!auth.currentUser) throw new Error('Please sign in first.');
+  return reauthenticateWithPopup(auth.currentUser, googleAuthProvider, browserPopupRedirectResolver);
+};
+
 export const logOut = () => signOut(auth);
+
+export interface DomainAuthorizationCheck {
+  checkedAt: string;
+  hostname: string;
+  projectId: string;
+  authDomain: string;
+  authorized: boolean | null;
+  authorizedDomains: string[];
+  consoleUrl: string;
+  error?: string;
+}
+
+export async function checkAuthorizedDomain(): Promise<DomainAuthorizationCheck> {
+  const hostname = getCurrentHostname();
+  const checkedAt = new Date().toISOString();
+  const consoleUrl = getFirebaseAuthConsoleUrl(resolvedFirebaseConfig.projectId);
+
+  if (!firebaseConfigValidation.valid) {
+    return {
+      checkedAt,
+      hostname,
+      projectId: resolvedFirebaseConfig.projectId,
+      authDomain: resolvedFirebaseConfig.authDomain,
+      authorized: false,
+      authorizedDomains: [],
+      consoleUrl,
+      error: `Missing required Firebase config fields: ${firebaseConfigValidation.missingFields.join(', ')}.`,
+    };
+  }
+
+  try {
+    const res = await fetch(
+      `https://www.googleapis.com/identitytoolkit/v3/relyingparty/getProjectConfig?key=${encodeURIComponent(resolvedFirebaseConfig.apiKey)}`,
+      { method: 'GET' },
+    );
+    if (!res.ok) {
+      return {
+        checkedAt,
+        hostname,
+        projectId: resolvedFirebaseConfig.projectId,
+        authDomain: resolvedFirebaseConfig.authDomain,
+        authorized: null,
+        authorizedDomains: [],
+        consoleUrl,
+        error: `Unable to verify authorized domains (HTTP ${res.status}).`,
+      };
+    }
+    const data = (await res.json()) as { authorizedDomains?: string[] };
+    const authorizedDomains = Array.isArray(data.authorizedDomains) ? data.authorizedDomains : [];
+    const authorized = hostname ? isHostnameAuthorized(hostname, authorizedDomains) : null;
+    return {
+      checkedAt,
+      hostname,
+      projectId: resolvedFirebaseConfig.projectId,
+      authDomain: resolvedFirebaseConfig.authDomain,
+      authorized,
+      authorizedDomains,
+      consoleUrl,
+    };
+  } catch (err) {
+    return {
+      checkedAt,
+      hostname,
+      projectId: resolvedFirebaseConfig.projectId,
+      authDomain: resolvedFirebaseConfig.authDomain,
+      authorized: null,
+      authorizedDomains: [],
+      consoleUrl,
+      error: err instanceof Error ? err.message : 'Network error checking domain authorization.',
+    };
+  }
+}
+
+export interface EmailPasswordProviderStatus {
+  checkedAt: string;
+  enabled: boolean | null;
+  reason?: string;
+  providersConsoleUrl: string;
+}
+
+export async function checkEmailPasswordProviderStatus(): Promise<EmailPasswordProviderStatus> {
+  const checkedAt = new Date().toISOString();
+  const providersConsoleUrl = `https://console.firebase.google.com/project/${encodeURIComponent(resolvedFirebaseConfig.projectId)}/authentication/providers`;
+
+  if (!firebaseConfigValidation.valid) {
+    return {
+      checkedAt,
+      enabled: false,
+      reason: 'Missing required Firebase configuration fields.',
+      providersConsoleUrl,
+    };
+  }
+
+  try {
+    // Read-only probe against a reserved .invalid email; never creates an account.
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(resolvedFirebaseConfig.apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'provider-status-check@example.invalid',
+          password: 'status-check-only-no-account',
+          returnSecureToken: false,
+        }),
+      },
+    );
+    const data = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
+    const errMsg = String(data?.error?.message || '').toUpperCase();
+    if (errMsg.includes('PASSWORD_LOGIN_DISABLED') || errMsg.includes('OPERATION_NOT_ALLOWED')) {
+      return {
+        checkedAt,
+        enabled: false,
+        reason: 'Email/Password sign-in is disabled in Firebase Console.',
+        providersConsoleUrl,
+      };
+    }
+    if (errMsg.includes('CONFIGURATION_NOT_FOUND')) {
+      return {
+        checkedAt,
+        enabled: false,
+        reason: 'Firebase Authentication is not fully initialized for this project.',
+        providersConsoleUrl,
+      };
+    }
+    if (
+      errMsg.includes('INVALID_LOGIN_CREDENTIALS') ||
+      errMsg.includes('EMAIL_NOT_FOUND') ||
+      errMsg.includes('INVALID_PASSWORD') ||
+      errMsg.includes('USER_DISABLED')
+    ) {
+      return {
+        checkedAt,
+        enabled: true,
+        providersConsoleUrl,
+      };
+    }
+    return {
+      checkedAt,
+      enabled: null,
+      reason: errMsg || `Unexpected status (HTTP ${res.status}).`,
+      providersConsoleUrl,
+    };
+  } catch (err) {
+    return {
+      checkedAt,
+      enabled: null,
+      reason: err instanceof Error ? err.message : 'Network error checking provider status.',
+      providersConsoleUrl,
+    };
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -49,7 +297,7 @@ export function isQuotaExceededError(error: unknown): boolean {
 }
 
 export function getFirestoreUpgradeUrl(): string {
-  return `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+  return `https://console.firebase.google.com/project/${resolvedFirebaseConfig.projectId}/firestore/databases/${resolvedFirebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
 }
 
 export function handleFirestoreError(
@@ -101,7 +349,7 @@ export async function testConnection(): Promise<ConnectionTestResult> {
     lastConnectionResult = {
       reachable: true,
       checkedAt,
-      databaseId: firebaseConfig.firestoreDatabaseId,
+      databaseId: resolvedFirebaseConfig.firestoreDatabaseId,
     };
     return lastConnectionResult;
   } catch (error) {
@@ -112,7 +360,7 @@ export async function testConnection(): Promise<ConnectionTestResult> {
       lastConnectionResult = {
         reachable: false,
         checkedAt,
-        databaseId: firebaseConfig.firestoreDatabaseId,
+        databaseId: resolvedFirebaseConfig.firestoreDatabaseId,
         error: 'Client is offline. Check Firebase configuration and network connectivity.',
       };
       return lastConnectionResult;
@@ -121,7 +369,7 @@ export async function testConnection(): Promise<ConnectionTestResult> {
     lastConnectionResult = {
       reachable: isPermDeniedSignedOut,
       checkedAt,
-      databaseId: firebaseConfig.firestoreDatabaseId,
+      databaseId: resolvedFirebaseConfig.firestoreDatabaseId,
       error: isPermDeniedSignedOut ? undefined : msg,
     };
     return lastConnectionResult;

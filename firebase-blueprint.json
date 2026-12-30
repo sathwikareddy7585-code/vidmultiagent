@@ -12,6 +12,10 @@
         "role": { "type": "string", "enum": ["founder", "member"] },
         "theme": { "type": "string", "enum": ["dark", "light"] },
         "defaultCompanyId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]*$" },
+        "activeCompanyId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]*$" },
+        "accountStatus": { "type": "string", "enum": ["active", "suspended"] },
+        "emailVerified": { "type": "boolean" },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -49,7 +53,7 @@
         "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "role": { "type": "string", "enum": ["founder", "admin", "member", "viewer"] },
+        "role": { "type": "string", "enum": ["founder", "admin", "manager", "member", "viewer"] },
         "status": { "type": "string", "enum": ["active", "revoked"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -384,6 +388,151 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "companyId", "ownerId", "actorUid", "actorName", "actorType", "action", "entityType", "level", "createdAt"]
+    },
+    "AgentSession": {
+      "title": "AgentSession",
+      "description": "Bounded execution context and session reference for an AI agent.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "contextSummary": { "type": "string", "maxLength": 8000 },
+        "status": { "type": "string", "enum": ["active", "idle", "closed"] },
+        "messageCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "ownerId", "agentId", "status", "messageCount", "createdAt", "updatedAt"]
+    },
+    "CompanyPolicy": {
+      "title": "CompanyPolicy",
+      "description": "Governance policy governing approvals, security, and agent limits.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "key": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "enforcement": { "type": "string", "enum": ["mandatory", "advisory"] },
+        "enabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "ownerId", "key", "title", "enforcement", "enabled", "createdAt", "updatedAt"]
+    },
+    "CompanySetting": {
+      "title": "CompanySetting",
+      "description": "Company-scoped operational and workflow settings.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "settingKey": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "valueJson": { "type": "string", "maxLength": 8000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "ownerId", "settingKey", "valueJson", "createdAt", "updatedAt"]
+    },
+    "ProjectRequirement": {
+      "title": "ProjectRequirement",
+      "description": "Structured product requirement inside a project.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "priority": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+        "status": { "type": "string", "enum": ["draft", "approved", "implemented", "deferred"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "projectId", "ownerId", "title", "priority", "status", "createdAt", "updatedAt"]
+    },
+    "ProjectMilestone": {
+      "title": "ProjectMilestone",
+      "description": "Trackable delivery milestone inside a project.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "blocked"] },
+        "progress": { "type": "number" },
+        "targetDate": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "projectId", "ownerId", "title", "status", "progress", "createdAt", "updatedAt"]
+    },
+    "WorkflowStep": {
+      "title": "WorkflowStep",
+      "description": "Individual checkpointed workflow step with lease and retry count.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workflowId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "stepKey": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "assignedAgent": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["pending", "running", "review", "completed", "failed", "paused", "cancelled"] },
+        "attemptCount": { "type": "number" },
+        "checkpoint": { "type": "string", "maxLength": 8000 },
+        "errorMessage": { "type": "string", "maxLength": 2000 },
+        "leaseHolder": { "type": "string", "maxLength": 128 },
+        "leaseExpiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "projectId", "ownerId", "workflowId", "stepKey", "status", "attemptCount", "createdAt", "updatedAt"]
+    },
+    "ArtifactVersion": {
+      "title": "ArtifactVersion",
+      "description": "Immutable version snapshot for a generated project artifact.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "artifactId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "number" },
+        "contentPreview": { "type": "string", "maxLength": 64000 },
+        "changeSummary": { "type": "string", "maxLength": 500 },
+        "authorName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "projectId", "ownerId", "artifactId", "version", "createdAt"]
+    },
+    "ProjectReview": {
+      "title": "ProjectReview",
+      "description": "Append-only QA, security, or executive review entry for a project.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reviewType": { "type": "string", "enum": ["qa", "security", "architecture", "executive"] },
+        "reviewerName": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["passed", "changes_requested", "blocked"] },
+        "summary": { "type": "string", "maxLength": 4000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "projectId", "ownerId", "reviewType", "reviewerName", "status", "summary", "createdAt"]
     }
   },
   "firestore": {
@@ -407,9 +556,29 @@
       "schema": { "$ref": "#/entities/Agent" },
       "description": "AI executive, head, lead, and employee agents."
     },
+    "/companies/{companyId}/agent_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/AgentSession" },
+      "description": "Bounded execution context sessions per agent."
+    },
+    "/companies/{companyId}/policies/{policyId}": {
+      "schema": { "$ref": "#/entities/CompanyPolicy" },
+      "description": "Company governance policies."
+    },
+    "/companies/{companyId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/CompanySetting" },
+      "description": "Company workflow and operational settings."
+    },
     "/companies/{companyId}/projects/{projectId}": {
       "schema": { "$ref": "#/entities/Project" },
       "description": "Company projects."
+    },
+    "/companies/{companyId}/projects/{projectId}/requirements/{requirementId}": {
+      "schema": { "$ref": "#/entities/ProjectRequirement" },
+      "description": "Structured requirements within a project."
+    },
+    "/companies/{companyId}/projects/{projectId}/milestones/{milestoneId}": {
+      "schema": { "$ref": "#/entities/ProjectMilestone" },
+      "description": "Delivery milestones within a project."
     },
     "/companies/{companyId}/projects/{projectId}/tasks/{taskId}": {
       "schema": { "$ref": "#/entities/Task" },
@@ -419,9 +588,17 @@
       "schema": { "$ref": "#/entities/Workflow" },
       "description": "Execution workflows within a project."
     },
+    "/companies/{companyId}/projects/{projectId}/workflow_steps/{stepId}": {
+      "schema": { "$ref": "#/entities/WorkflowStep" },
+      "description": "Checkpointed workflow steps within a project."
+    },
     "/companies/{companyId}/projects/{projectId}/artifacts/{artifactId}": {
       "schema": { "$ref": "#/entities/Artifact" },
       "description": "Project artifacts and bounded metadata."
+    },
+    "/companies/{companyId}/projects/{projectId}/artifact_versions/{versionId}": {
+      "schema": { "$ref": "#/entities/ArtifactVersion" },
+      "description": "Immutable artifact version history."
     },
     "/companies/{companyId}/projects/{projectId}/execution_logs/{logId}": {
       "schema": { "$ref": "#/entities/ExecutionLog" },
@@ -430,6 +607,10 @@
     "/companies/{companyId}/projects/{projectId}/test_results/{testId}": {
       "schema": { "$ref": "#/entities/TestResult" },
       "description": "Append-only test execution results for a project."
+    },
+    "/companies/{companyId}/projects/{projectId}/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/ProjectReview" },
+      "description": "Append-only QA, security, and executive reviews."
     },
     "/companies/{companyId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/Message" },

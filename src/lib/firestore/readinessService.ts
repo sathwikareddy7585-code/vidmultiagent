@@ -41,6 +41,22 @@ export async function runFirestoreDiagnostics(): Promise<FirebaseReadinessReport
     detail: 'Google Sign-In is configured natively. Email/Password requires enabling in Firebase Console.',
   });
 
+  // 2.5 Authorized Domain Check (live read-only Firebase check)
+  const { checkAuthorizedDomain } = await import('../firebase.ts');
+  const domainRes = await checkAuthorizedDomain();
+  checks.push({
+    key: 'authorized_domain',
+    label: 'Authorized Domain',
+    status: domainRes.authorized === true ? 'ready' : domainRes.authorized === false ? 'unavailable' : 'limited',
+    summary:
+      domainRes.authorized === true
+        ? `Hostname "${domainRes.hostname}" is authorized in Firebase project ${domainRes.projectId}.`
+        : domainRes.authorized === false
+          ? `Hostname "${domainRes.hostname}" must be added under Firebase Console → Authorized domains.`
+          : domainRes.error || 'Could not verify authorized domain status.',
+    detail: `Console: ${domainRes.consoleUrl}`,
+  });
+
   // 3. Firestore Connectivity Probe
   const conn = await testConnection();
   checks.push({
@@ -97,9 +113,17 @@ export async function runFirestoreDiagnostics(): Promise<FirebaseReadinessReport
     label: 'Security Rules Deployment',
     status: securityRuleOk ? 'ready' : user ? 'limited' : 'pending',
     summary: securityRuleOk
-      ? 'Deployed Eight-Pillar rules active (company-member isolation, verified writes, append-only audit logs).'
+      ? 'Deployed Eight-Pillar rules active across 27 hierarchical collections (company-member isolation, verified writes, append-only audit logs).'
       : 'Waiting for authenticated verification.',
     detail: 'ESLint validated with @firebase/eslint-plugin-security-rules (0 errors).',
+  });
+
+  checks.push({
+    key: 'app_check',
+    label: 'Firebase App Check',
+    status: 'pending',
+    summary: 'Configuration required — not enforced yet so legitimate Vercel/preview users are not blocked.',
+    detail: 'Register a reCAPTCHA Enterprise/v3 site key in Firebase Console → App Check before enabling enforcement.',
   });
 
   checks.push({
@@ -114,7 +138,7 @@ export async function runFirestoreDiagnostics(): Promise<FirebaseReadinessReport
 
   checks.push({
     key: 'projects_ready',
-    label: 'Project Readiness',
+    label: 'Project & Workflow Persistence',
     status: counts.projects > 0 ? 'ready' : 'pending',
     summary:
       counts.projects > 0
@@ -122,20 +146,47 @@ export async function runFirestoreDiagnostics(): Promise<FirebaseReadinessReport
         : 'Create a project or sync active initiatives into Firestore.',
   });
 
+  // 5. Non-sensitive /api/health probe for AI & runtime status
+  let aiConfigured: boolean | null = null;
+  let runtimeLabel = 'unknown';
+  try {
+    const hRes = await fetch('/api/health');
+    if (hRes.ok) {
+      const hJson = (await hRes.json()) as { aiConfigured?: boolean; runtime?: string };
+      aiConfigured = typeof hJson.aiConfigured === 'boolean' ? hJson.aiConfigured : null;
+      runtimeLabel = hJson.runtime || 'express-dev';
+    }
+  } catch {
+    aiConfigured = null;
+  }
+
   checks.push({
     key: 'native_ai',
-    label: 'Native AI Engine',
+    label: 'AI Inference Engine',
+    status: aiConfigured === true ? 'ready' : aiConfigured === false ? 'unavailable' : 'limited',
+    summary:
+      aiConfigured === true
+        ? 'Server-side Gemini runtime is configured (zero keys exposed to browser).'
+        : aiConfigured === false
+          ? 'GEMINI_API_KEY is not configured in this deployment environment (no simulated fallback).'
+          : 'Unable to determine server-side AI status (check /api/health).',
+    detail: 'Firebase AI Logic / App Check can be enabled later without activating billing automatically.',
+  });
+
+  checks.push({
+    key: 'vercel_readiness',
+    label: 'Vercel Deployment Readiness',
     status: 'ready',
-    summary: 'Platform-managed Gemini integration (Quota-Smart Native Mode enabled for Free Tier limits).',
-    detail: 'Zero manual API keys required. Pauses cleanly with saved progress on 429 rate limits.',
+    summary: `vercel.json, firestore.indexes.json, browser ZIP export, and /api/* serverless handlers are ready (runtime: ${runtimeLabel}).`,
+    detail: 'After deploying to Vercel, authorize the exact .vercel.app hostname in Firebase Console.',
   });
 
   checks.push({
     key: 'native_execution',
-    label: 'Native Execution Mode',
+    label: 'Nested App Sandbox Execution',
     status: 'limited',
-    summary: 'Allowlisted native syntax checks, unit tests, static security scan & ZIP export.',
-    detail: 'Full Docker/FastAPI multi-app preview requires local export (not available on Spark-only cloud preview).',
+    summary: 'Browser ZIP export works everywhere. Docker/FastAPI/pytest execution is unavailable in cloud preview & Vercel serverless.',
+    detail: 'Export generated source ZIP to run full-stack generated apps locally or deploy independently.',
   });
 
   return {

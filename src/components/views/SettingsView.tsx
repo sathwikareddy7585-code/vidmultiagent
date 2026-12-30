@@ -1,5 +1,7 @@
-import { LogOut, Moon, Pause, Play, Plus, Sun } from 'lucide-react';
-import { authFetch, logOut } from '../../lib/firebase.ts';
+import { useState } from 'react';
+import { LogOut, Moon, Pause, Play, Plus, ShieldCheck, Sun } from 'lucide-react';
+import { auth, authFetch, firebaseMeta, logOut, reauthenticateWithGoogle } from '../../lib/firebase.ts';
+import { mapFirebaseAuthError } from '../../lib/firebaseAuthErrors.ts';
 import type { Company, UserProfile } from '../../types.ts';
 import { PageHeader, PrimaryButton, SecondaryButton } from '../ui.tsx';
 
@@ -18,6 +20,14 @@ export function SettingsView({
   onCompanyChange: (c: Company) => void;
   onNewCompany: () => void;
 }) {
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const [reauthBusy, setReauthBusy] = useState(false);
+  const [reauthNotice, setReauthNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const hasGoogleProvider = Boolean(
+    auth.currentUser?.providerData.some((p) => p.providerId === 'google.com'),
+  );
+
   const toggleWorkflow = async () => {
     const next = company.workflowStatus === 'active' ? 'paused' : 'active';
     const res = await authFetch(`/api/companies/${company.id}`, {
@@ -26,6 +36,20 @@ export function SettingsView({
     });
     const json = await res.json();
     if (res.ok) onCompanyChange(json.company);
+  };
+
+  const handleReauth = async () => {
+    setReauthBusy(true);
+    setReauthNotice(null);
+    try {
+      await reauthenticateWithGoogle();
+      setReauthNotice({ kind: 'ok', text: 'Identity re-verified with Google.' });
+    } catch (err) {
+      const mapped = mapFirebaseAuthError(err, firebaseMeta.projectId);
+      setReauthNotice({ kind: 'err', text: `${mapped.title}: ${mapped.message}` });
+    } finally {
+      setReauthBusy(false);
+    }
   };
 
   return (
@@ -71,17 +95,57 @@ export function SettingsView({
           </PrimaryButton>
         </div>
 
-        <div className="p-5 flex items-center justify-between gap-4">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Founder account</h3>
-            <p className="text-xs text-slate-500 mt-0.5">
-              {user ? `${user.displayName} · ${user.email}` : 'Signed in'}
-            </p>
+        <div className="p-5 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Founder account</h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {user ? `${user.displayName} · ${user.email}` : 'Signed in'}
+                {auth.currentUser
+                  ? ` · ${auth.currentUser.emailVerified ? 'Email verified' : 'Email unverified'}`
+                  : ''}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {hasGoogleProvider && (
+                <SecondaryButton onClick={() => void handleReauth()} disabled={reauthBusy}>
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  {reauthBusy ? 'Verifying...' : 'Re-verify identity'}
+                </SecondaryButton>
+              )}
+              {!confirmSignOut ? (
+                <SecondaryButton onClick={() => setConfirmSignOut(true)}>
+                  <LogOut className="w-3.5 h-3.5" />
+                  Sign out
+                </SecondaryButton>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void logOut()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium transition-colors"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Confirm sign out
+                  </button>
+                  <SecondaryButton onClick={() => setConfirmSignOut(false)}>
+                    Cancel
+                  </SecondaryButton>
+                </div>
+              )}
+            </div>
           </div>
-          <SecondaryButton onClick={() => void logOut()}>
-            <LogOut className="w-3.5 h-3.5" />
-            Sign out
-          </SecondaryButton>
+          {reauthNotice && (
+            <p
+              className={`text-xs ${
+                reauthNotice.kind === 'ok'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {reauthNotice.text}
+            </p>
+          )}
         </div>
       </div>
     </div>
