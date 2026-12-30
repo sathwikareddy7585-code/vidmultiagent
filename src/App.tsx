@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { auth, authFetch, getAuthToken } from './lib/firebase.ts';
+import { ensureUserProfile } from './lib/firestore/index.ts';
 import type { Company, UserProfile, ViewKey } from './types.ts';
 import { AuthLanding } from './components/AuthLanding.tsx';
 import { CompanyOnboarding } from './components/CompanyOnboarding.tsx';
@@ -103,6 +104,9 @@ export default function App() {
         setSignedIn(true);
         setLoadingCompanies(true);
         try {
+          void ensureUserProfile(fbUser).catch((err) =>
+            console.warn('Firestore profile sync skipped:', err instanceof Error ? err.message : err),
+          );
           const [meRes, compRes] = await Promise.all([
             authFetch('/api/auth/me'),
             authFetch('/api/companies'),
@@ -392,7 +396,7 @@ export default function App() {
           {view === 'support' && <SupportView company={activeCompany} />}
           {view === 'reports' && <ReportsView company={activeCompany} />}
           {view === 'logs' && <ActivityLogsView company={activeCompany} />}
-          {view === 'infra_setup' && <InfraSetupView />}
+          {view === 'infra_setup' && <InfraSetupView activeCompany={activeCompany} />}
           {view === 'settings' && (
             <SettingsView
               company={activeCompany}

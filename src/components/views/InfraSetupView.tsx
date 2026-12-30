@@ -20,7 +20,8 @@ import {
   HardDrive,
 } from 'lucide-react';
 import { authFetch } from '../../lib/firebase.ts';
-import type { InfrastructureReport, InfraCheckItem, ServiceHealthState } from '../../types.ts';
+import type { Company, InfrastructureReport, InfraCheckItem, ServiceHealthState } from '../../types.ts';
+import { FirebaseReadinessPanel } from '../firebase/FirebaseReadinessPanel.tsx';
 import { PageHeader, PrimaryButton, SecondaryButton, inputClassName } from '../ui.tsx';
 
 function statusBadge(status: ServiceHealthState) {
@@ -76,7 +77,7 @@ function checkIcon(key: InfraCheckItem['key']) {
   }
 }
 
-export function InfraSetupView() {
+export function InfraSetupView({ activeCompany }: { activeCompany?: Company | null }) {
   const [report, setReport] = useState<InfrastructureReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -224,6 +225,9 @@ export function InfraSetupView() {
           </SecondaryButton>
         }
       />
+
+      {/* Complete Native Firebase & Cloud Firestore Readiness Panel */}
+      <FirebaseReadinessPanel activeCompany={activeCompany} />
 
       {/* Native Capabilities vs Platform Limitations */}
       {report && (

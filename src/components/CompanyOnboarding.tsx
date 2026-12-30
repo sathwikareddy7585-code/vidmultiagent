@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Building2 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
+import { createOrSyncCompanyOrganization } from '../lib/firestore/index.ts';
 import type { Company } from '../types.ts';
 import { FieldLabel, PrimaryButton, SecondaryButton, inputClassName } from './ui.tsx';
 
@@ -58,7 +59,23 @@ export function CompanyOnboarding({
       if (!res.ok) {
         throw new Error(data.error || 'Failed to create company');
       }
-      onCreated(data.company);
+      const created = data.company as Company;
+      void createOrSyncCompanyOrganization({
+        id: `co_pg_${created.id}`,
+        name: created.name,
+        industry: created.industry,
+        description: created.description,
+        objectives: created.objectives,
+        initialIdea: created.initialIdea,
+        companySize: created.companySize,
+        operationalPreferences: created.operationalPreferences,
+        goals: created.goals,
+        targetCustomers: created.targetCustomers,
+        workflowStatus: created.workflowStatus,
+      }).catch((err) =>
+        console.warn('Firestore company sync skipped:', err instanceof Error ? err.message : err),
+      );
+      onCreated(created);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create company');
     } finally {
