@@ -159,7 +159,7 @@ export async function checkAuthorizedDomain(): Promise<DomainAuthorizationCheck>
         error: `Unable to verify authorized domains (HTTP ${res.status}).`,
       };
     }
-    const data = (await res.json()) as { authorizedDomains?: string[] };
+    const data = (await res.json().catch(() => ({}))) as { authorizedDomains?: string[] };
     const authorizedDomains = Array.isArray(data.authorizedDomains) ? data.authorizedDomains : [];
     const authorized = hostname ? isHostnameAuthorized(hostname, authorizedDomains) : null;
     return {

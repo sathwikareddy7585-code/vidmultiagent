@@ -75,7 +75,10 @@ export function FirebaseReadinessPanel({ activeCompany }: { activeCompany?: Comp
   const [liveMessages, setLiveMessages] = useState<FsMessage[]>([]);
   const [liveNotifs, setLiveNotifs] = useState<FsNotification[]>([]);
 
-  const targetCompanyId = activeCompany ? `co_pg_${activeCompany.id}` : null;
+  const fsIdFromCompany = activeCompany && 'firestoreId' in activeCompany
+    ? (activeCompany as Company & { firestoreId?: string }).firestoreId
+    : undefined;
+  const targetCompanyId = activeCompany ? (fsIdFromCompany || `co_pg_${activeCompany.id}`) : null;
 
   const refresh = async () => {
     setLoading(true);
@@ -211,6 +214,10 @@ export function FirebaseReadinessPanel({ activeCompany }: { activeCompany?: Comp
           <p className="text-xs text-slate-500">
             Project <span className="font-mono text-slate-700 dark:text-slate-300">{firebaseMeta.projectId}</span> · Database{' '}
             <span className="font-mono text-slate-700 dark:text-slate-300">{firebaseMeta.firestoreDatabaseId}</span>
+          </p>
+          <p className="text-[11px] text-slate-500 font-mono">
+            Build <span className="text-slate-700 dark:text-slate-300">{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'}</span> ·{' '}
+            {typeof __BUILD_TIME__ !== 'undefined' ? __BUILD_TIME__.replace('T', ' ').slice(0, 19) + ' UTC' : 'local'}
           </p>
         </div>
 

@@ -12,7 +12,10 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
-import { auth, authFetch } from '../../lib/firebase.ts';
+import { useRef } from 'react';
+import { apiJsonRequest, isJsonContentType, safeParseJsonResponse, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { triggerZipDownload, type BrowserZipEntry } from '../../lib/browserZip.ts';
+import { auth, getAuthToken } from '../../lib/firebase.ts';
 import {
   appendAuditLog,
   appendExecutionLog,
@@ -134,34 +137,132 @@ export function Phase4CommandCenter({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+  const [firestoreMode, setFirestoreMode] = useState(Boolean(fsCompanyId));
+  const [generatedFiles, setGeneratedFiles] = useState<BrowserZipEntry[]>([]);
+  const controlRef = useRef<'run' | 'pause' | 'cancel'>('run');
+
+  const loadCapsFromServerless = async () => {
+    try {
+      const { data } = await apiJsonRequest<{
+        firebaseProjectId?: string;
+        firestoreDatabaseId?: string;
+        aiModel?: string;
+        capabilities?: Array<{ key: string; status: CapEntry['status']; details: string }>;
+        limitations?: string[];
+      }>('/api/capabilities', { timeoutMs: 12_000 });
+      setCaps({
+        modelName: data.aiModel || 'gemini-2.5-flash',
+        firebaseProjectId: data.firebaseProjectId || '',
+        firestoreDatabaseId: data.firestoreDatabaseId || '',
+        capabilities: (data.capabilities ?? []).map((c) => ({
+          key: c.key,
+          label: c.key.replace(/_/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase()),
+          category: 'serverless',
+          status: c.status,
+          details: c.details,
+        })),
+        limitations: data.limitations ?? [],
+        lastProbe: { ran: false, ok: false },
+      });
+      setToolCount(6);
+      setFirestoreMode(true);
+    } catch (capErr) {
+      // Fallback honestly to public /api/health
+      try {
+        const { data: h } = await apiJsonRequest<{
+          aiConfigured?: boolean;
+          aiModel?: string;
+          projectId?: string;
+          firestoreDatabaseId?: string;
+        }>('/api/health', { requireAuth: false, timeoutMs: 10_000 });
+        setCaps({
+          modelName: h.aiModel || 'unknown',
+          firebaseProjectId: h.projectId || '',
+          firestoreDatabaseId: h.firestoreDatabaseId || '',
+          capabilities: [
+            {
+              key: 'firestore_db',
+              label: 'Cloud Firestore',
+              category: 'database',
+              status: 'available',
+              details: `Client-side Firestore persistence (${h.firestoreDatabaseId || 'configured'}).`,
+            },
+            {
+              key: 'gemini_inference',
+              label: 'Gemini Inference',
+              category: 'ai',
+              status: h.aiConfigured ? 'available' : 'unavailable',
+              details: h.aiConfigured
+                ? 'Server-side GEMINI_API_KEY configured.'
+                : 'GEMINI_API_KEY is not configured on this host (no simulated fallback).',
+            },
+            {
+              key: 'browser_zip_export',
+              label: 'Browser ZIP Export',
+              category: 'export',
+              status: 'available',
+              details: 'Download generated artifacts directly in the browser.',
+            },
+          ],
+          limitations: ['Running in Cloud Firestore + Vercel Serverless mode.'],
+          lastProbe: { ran: false, ok: false },
+        });
+        setFirestoreMode(true);
+      } catch {
+        setError(capErr instanceof Error ? capErr.message : 'Unable to load execution capabilities.');
+      }
+    }
+  };
+
   const loadCaps = async () => {
+    setError(null);
+    if (fsCompanyId) {
+      await loadCapsFromServerless();
+      return;
+    }
     try {
       const [cRes, tRes] = await Promise.all([
-        authFetch(`/api/companies/${company.id}/phase4/capabilities`),
-        authFetch(`/api/companies/${company.id}/phase4/tools`),
+        apiJsonRequest<CapReport>(`/api/companies/${company.id}/phase4/capabilities`),
+        apiJsonRequest<{ count?: number }>(`/api/companies/${company.id}/phase4/tools`),
       ]);
-      if (cRes.ok) setCaps(await cRes.json());
-      if (tRes.ok) {
-        const tj = await tRes.json();
-        setToolCount(tj.count ?? 0);
-      }
+      setCaps(cRes.data);
+      setToolCount(tRes.data.count ?? 0);
+      setFirestoreMode(false);
     } catch (err) {
+      if (shouldFallbackToFirestoreClient(err)) {
+        await loadCapsFromServerless();
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
   useEffect(() => {
     void loadCaps();
-  }, [company.id]);
+  }, [company.id, fsCompanyId]);
 
   const handleProbeAi = async () => {
     setProbing(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/phase4/probe-ai`, { method: 'POST' });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Probe failed');
+      if (firestoreMode || fsCompanyId) {
+        const { data } = await apiJsonRequest<{ ok?: boolean; durationMs?: number; sample?: string; error?: string }>(
+          '/api/ai/probe',
+          { method: 'POST', timeoutMs: 25_000 },
+        );
+        await loadCaps();
+        setNotice(
+          data.ok
+            ? `Real Gemini inference verified in ${data.durationMs ?? 0}ms: ${data.sample ?? 'ok'}`
+            : `Probe failed: ${data.error ?? 'AI not configured'}`,
+        );
+        return;
+      }
+      const { data: json } = await apiJsonRequest<{
+        probe?: { ok?: boolean; durationMs?: number; sample?: string; error?: string };
+      }>(`/api/companies/${company.id}/phase4/probe-ai`, { method: 'POST' });
       await loadCaps();
       setNotice(
         json.probe?.ok
@@ -175,28 +276,255 @@ export function Phase4CommandCenter({
     }
   };
 
+  const runServerlessFirestorePipeline = async () => {
+    const targetFsId = fsCompanyId || `co_pg_${company.id}`;
+    if (!auth.currentUser) {
+      throw new Error('Please sign in with Google before starting a build.');
+    }
+    if (!auth.currentUser.emailVerified) {
+      throw new Error('Please verify your email address before persisting builds to Cloud Firestore.');
+    }
+
+    const steps: Array<{ key: string; title: string; agent: string; manager: string }> = [
+      { key: 'ceo_plan', title: 'Executive Strategic Plan', agent: 'Elena Vance (CEO)', manager: 'Founder' },
+      { key: 'pm_requirements', title: 'Product Requirements (PRD)', agent: 'Product Manager', manager: 'Elena Vance (CEO)' },
+      { key: 'cto_architecture', title: 'Technical Architecture', agent: 'CTO', manager: 'Elena Vance (CEO)' },
+      { key: 'engineer_artifacts', title: 'Starter Source Artifacts', agent: 'Engineering Team', manager: 'CTO' },
+      { key: 'qa_security_review', title: 'QA & Security Review', agent: 'QA & Security Review', manager: 'CTO' },
+      { key: 'ceo_report', title: 'Final Founder Briefing', agent: 'Elena Vance (CEO)', manager: 'Founder' },
+    ];
+
+    controlRef.current = 'run';
+    setGeneratedFiles([]);
+
+    const prj = await fsCreateProject(targetFsId, {
+      name: projectName.trim(),
+      description: instruction.trim(),
+      techStack,
+      priority: 'high',
+    });
+
+    const runState: Phase4Run = {
+      devProjectId: 0,
+      projectName: prj.name,
+      status: 'running',
+      currentAgent: steps[0].agent,
+      modelCallsUsed: 0,
+      limits: { maxModelCalls: 6 },
+      tasks: steps.map((s, idx) => ({
+        taskId: s.key,
+        stageKey: s.key,
+        title: s.title,
+        agentName: s.agent,
+        reportingManager: s.manager,
+        dependsOn: idx === 0 ? [] : [steps[idx - 1].key],
+        state: 'pending',
+        deliverableSummary: '',
+        evidence: '',
+        attemptCount: 0,
+      })),
+      actions: [],
+      decisions: [],
+      validationSummary: { passedChecks: 0, failedChecks: 0, securityStatus: 'pending', securityFindings: 0, errors: [] },
+      errorMessage: null,
+    };
+    setActiveRun({ ...runState });
+
+    const files: BrowserZipEntry[] = [];
+    let priorContext = '';
+    for (let i = 0; i < steps.length; i += 1) {
+      if (controlRef.current !== 'run') {
+        runState.status = controlRef.current === 'pause' ? 'paused' : 'cancelled';
+        setActiveRun({ ...runState, tasks: [...runState.tasks], actions: [...runState.actions] });
+        setNotice(`Pipeline ${runState.status} after ${runState.modelCallsUsed} step(s). Completed artifacts remain saved in Cloud Firestore.`);
+        return;
+      }
+      const step = steps[i];
+      runState.currentAgent = step.agent;
+      runState.tasks[i] = { ...runState.tasks[i], state: 'running', attemptCount: 1 };
+      setActiveRun({ ...runState, tasks: [...runState.tasks], actions: [...runState.actions] });
+
+      const stepRes = await apiJsonRequest<{
+        ok: boolean;
+        actor: string;
+        model: string;
+        durationMs: number;
+        output: Record<string, unknown>;
+      }>('/api/ai/step', {
+        method: 'POST',
+        timeoutMs: 55_000,
+        body: JSON.stringify({
+          stepKey: step.key,
+          projectName: prj.name,
+          instruction: instruction.trim(),
+          priorContext: priorContext.slice(-10_000),
+        }),
+      });
+
+      const out = stepRes.data.output || {};
+      const summary = typeof out.summary === 'string' ? out.summary : 'Completed step.';
+      runState.modelCallsUsed += 1;
+      runState.tasks[i] = {
+        ...runState.tasks[i],
+        state: 'completed',
+        deliverableSummary: summary,
+        evidence: `${stepRes.data.durationMs}ms · persisted in Firestore`,
+      };
+      runState.actions.push({
+        actionId: `${step.key}_${Date.now()}`,
+        agentId: step.key,
+        toolName: 'api.ai.step',
+        actionType: 'inference',
+        expectedResult: step.title,
+        status: 'completed',
+        approvalRequired: Boolean(out.needsApproval),
+      });
+
+      await fsCreateTask(targetFsId, prj.id, { title: step.title, description: summary, priority: 'high' });
+      await appendExecutionLog(targetFsId, prj.id, {
+        stage: step.key,
+        actorName: step.agent,
+        level: 'info',
+        message: summary,
+        durationMs: stepRes.data.durationMs,
+      });
+      await fsRecordUsage(targetFsId, {
+        category: 'ai_call',
+        model: stepRes.data.model,
+        operation: step.key,
+        status: 'ok',
+      });
+
+      if (typeof out.artifactPath === 'string' && typeof out.artifactContent === 'string') {
+        const cleanPath = out.artifactPath.trim() || `${step.key}.md`;
+        files.push({ path: cleanPath, content: out.artifactContent });
+        await fsSaveArtifact(targetFsId, prj.id, {
+          title: cleanPath,
+          artifactType: cleanPath.endsWith('.md') ? 'document' : 'code',
+          path: cleanPath,
+          content: out.artifactContent,
+          createdByName: step.agent,
+        });
+      }
+
+      if (Array.isArray(out.files)) {
+        for (const f of out.files.slice(0, 3)) {
+          if (f && typeof f === 'object' && typeof (f as { path?: unknown }).path === 'string' && typeof (f as { content?: unknown }).content === 'string') {
+            const fp = (f as { path: string }).path;
+            const fc = (f as { content: string }).content;
+            files.push({ path: fp, content: fc });
+            await fsSaveArtifact(targetFsId, prj.id, {
+              title: fp,
+              artifactType: 'code',
+              path: fp,
+              content: fc,
+              createdByName: step.agent,
+            });
+          }
+        }
+      }
+
+      if (step.key === 'ceo_plan' && out.needsApproval) {
+        await fsRequestApproval(targetFsId, {
+          requestedByType: 'agent',
+          requestedByName: step.agent,
+          category: 'product_release',
+          title: `Approve build scope for ${prj.name}`,
+          description: summary,
+        });
+      }
+
+      if (step.key === 'qa_security_review') {
+        const passed = Boolean(out.passed);
+        const findings = Array.isArray(out.findings) ? out.findings.map(String) : [];
+        runState.validationSummary = {
+          passedChecks: passed ? 1 : 0,
+          failedChecks: passed ? 0 : 1,
+          securityStatus: passed ? 'passed' : 'review_required',
+          securityFindings: findings.length,
+          errors: passed ? [] : findings,
+        };
+        await appendTestResult(targetFsId, prj.id, {
+          suiteName: 'QA & Security Review (AI Static Review)',
+          runType: 'security_scan',
+          status: passed ? 'passed' : 'failed',
+          passedCount: passed ? 1 : 0,
+          failedCount: passed ? 0 : 1,
+          output: findings.join('\n') || summary,
+        });
+      }
+
+      if (step.key === 'ceo_report') {
+        await fsSendMessage(targetFsId, {
+          channel: 'executive',
+          senderName: step.agent,
+          receiverLabel: 'Founder',
+          messageType: 'report',
+          priority: 'high',
+          content: summary,
+        });
+        await fsRecordDecision(targetFsId, {
+          title: `Completed AI build artifacts for ${prj.name}`,
+          rationale: summary,
+          decidedByName: step.agent,
+          category: 'product',
+          impact: 'high',
+        });
+      }
+
+      priorContext += `\n[${step.key}] ${summary}`;
+      setGeneratedFiles([...files]);
+      setActiveRun({ ...runState, tasks: [...runState.tasks], actions: [...runState.actions] });
+    }
+
+    runState.status = 'completed';
+    runState.currentAgent = null;
+    await appendAuditLog(targetFsId, {
+      actorName: auth.currentUser.displayName || 'Founder',
+      actorType: 'founder',
+      action: 'phase4.serverless_run_completed',
+      entityType: 'project',
+      entityId: prj.id,
+      details: `Completed 6 real AI steps and saved ${files.length} artifacts directly to Cloud Firestore.`,
+      level: 'info',
+    });
+    setActiveRun({ ...runState, tasks: [...runState.tasks], actions: [...runState.actions] });
+    setNotice(`Completed 6 real serverless AI steps and persisted ${files.length} artifact(s) in Cloud Firestore. Use "Download ZIP" to export locally.`);
+  };
+
   const handleStartRun = async () => {
     if (projectName.trim().length < 2 || instruction.trim().length < 10) return;
     setRunning(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/phase4/run`, {
-        method: 'POST',
-        body: JSON.stringify({
-          projectName: projectName.trim(),
-          founderInstruction: instruction.trim(),
-          techStack,
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Phase 4 execution failed');
-      const run = json.run as Phase4Run;
+      if (firestoreMode || fsCompanyId) {
+        await runServerlessFirestorePipeline();
+        return;
+      }
+      const { data: json } = await apiJsonRequest<{ run: Phase4Run }>(
+        `/api/companies/${company.id}/phase4/run`,
+        {
+          method: 'POST',
+          timeoutMs: 120_000,
+          body: JSON.stringify({
+            projectName: projectName.trim(),
+            founderInstruction: instruction.trim(),
+            techStack,
+          }),
+        },
+      );
+      const run = json.run;
       setActiveRun(run);
       setNotice(
         `Phase 4 workflow finished with status "${run.status}" (${run.modelCallsUsed} Gemini call(s), ${run.validationSummary.passedChecks} check(s) passed, ${run.validationSummary.failedChecks} failed, security: ${run.validationSummary.securityStatus}).`,
       );
     } catch (err) {
+      if (shouldFallbackToFirestoreClient(err) && !firestoreMode) {
+        setFirestoreMode(true);
+        setError('Full Express Phase 4 runner is unavailable on this host. Click "Start autonomous build" again to run the 6-step serverless AI + Firestore pipeline.');
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRunning(false);
@@ -205,12 +533,54 @@ export function Phase4CommandCenter({
 
   const handleControl = async (action: 'pause' | 'cancel') => {
     if (!activeRun) return;
-    const res = await authFetch(`/api/companies/${company.id}/phase4/runs/${activeRun.devProjectId}/control`, {
-      method: 'POST',
-      body: JSON.stringify({ action }),
-    });
-    const json = await res.json();
-    if (res.ok && json.run) setActiveRun(json.run);
+    if (firestoreMode || activeRun.devProjectId === 0) {
+      controlRef.current = action;
+      setNotice(`Signaled "${action}" — pipeline will stop cleanly after the current step finishes.`);
+      return;
+    }
+    try {
+      const { data: json } = await apiJsonRequest<{ run?: Phase4Run }>(
+        `/api/companies/${company.id}/phase4/runs/${activeRun.devProjectId}/control`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ action }),
+        },
+      );
+      if (json.run) setActiveRun(json.run);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to control workflow.');
+    }
+  };
+
+  const handleDownloadExport = async () => {
+    if (!activeRun) return;
+    if (generatedFiles.length > 0) {
+      triggerZipDownload(activeRun.projectName || 'autocompany-project', generatedFiles);
+      return;
+    }
+    try {
+      const urlPath = `/api/companies/${company.id}/dev-projects/${activeRun.devProjectId}/export.zip`;
+      const token = await getAuthToken();
+      const res = await fetch(urlPath, { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok || isJsonContentType(res)) {
+        if (isJsonContentType(res)) {
+          const errJson = await safeParseJsonResponse<{ error?: string }>(res, urlPath);
+          throw new Error(errJson.error || `Export failed (HTTP ${res.status}).`);
+        }
+        throw new Error(`Export failed (HTTP ${res.status}).`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${activeRun.projectName.replace(/[^a-zA-Z0-9._-]+/g, '_')}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to download ZIP.');
+    }
   };
 
   const handleSyncToFirestore = async () => {
@@ -218,15 +588,17 @@ export function Phase4CommandCenter({
       setError('Sign in with Google and complete a run first to sync to Firestore.');
       return;
     }
+    if (firestoreMode || activeRun.devProjectId === 0) {
+      setNotice('This serverless run already persisted all tasks, artifacts, logs, decisions, approvals, and usage directly into Cloud Firestore.');
+      return;
+    }
     setSyncingFs(true);
     setError(null);
     setNotice(null);
     try {
-      const bRes = await authFetch(
+      const { data: bJson } = await apiJsonRequest<{ bundle: Record<string, any> }>(
         `/api/companies/${company.id}/phase4/runs/${activeRun.devProjectId}/firestore-bundle`,
       );
-      const bJson = await bRes.json();
-      if (!bRes.ok) throw new Error(bJson.error || 'Failed to export Firestore bundle');
       const b = bJson.bundle;
 
       const fsCompanyId = `co_pg_${company.id}`;
@@ -442,21 +814,20 @@ export function Phase4CommandCenter({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {onSelectProject && (
+              {onSelectProject && activeRun.devProjectId > 0 && (
                 <SecondaryButton onClick={() => onSelectProject(activeRun.devProjectId)}>
                   Open Workspace Files
                 </SecondaryButton>
               )}
-              <a
-                href={`/api/companies/${company.id}/dev-projects/${activeRun.devProjectId}/export.zip`}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
+              <SecondaryButton onClick={() => void handleDownloadExport()}>
                 <Download className="w-3.5 h-3.5" /> Download ZIP
-              </a>
-              <PrimaryButton onClick={() => void handleSyncToFirestore()} disabled={syncingFs}>
-                <Database className="w-3.5 h-3.5" />
-                {syncingFs ? 'Syncing…' : 'Sync Run to Firestore'}
-              </PrimaryButton>
+              </SecondaryButton>
+              {!firestoreMode && activeRun.devProjectId > 0 && (
+                <PrimaryButton onClick={() => void handleSyncToFirestore()} disabled={syncingFs}>
+                  <Database className="w-3.5 h-3.5" />
+                  {syncingFs ? 'Syncing…' : 'Sync Run to Firestore'}
+                </PrimaryButton>
+              )}
             </div>
           </div>
 

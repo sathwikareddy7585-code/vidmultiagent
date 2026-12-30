@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { BookOpen, Pause, Play, Plus, Sparkles } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { collection, getDocs, limit, query } from 'firebase/firestore';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { db } from '../../lib/firebase.ts';
+import { saveCompanyMemory, setCompanyWorkflowStatus, stableNumericId, updateCompanyProfile, type FsCompanyMemory } from '../../lib/firestore/index.ts';
 import type { Company, KnowledgeDoc } from '../../types.ts';
 import {
   FieldLabel,
@@ -27,27 +30,72 @@ export function MyCompanyView({
   const [error, setError] = useState<string | null>(null);
   const [bannerFailed, setBannerFailed] = useState(false);
 
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+
   const loadDocs = async () => {
     try {
-      const res = await authFetch(`/api/companies/${company.id}/knowledge`);
-      const json = await res.json();
-      if (res.ok) setDocs(json.docs ?? []);
-    } catch {
-      // handled cleanly on action
+      if (fsCompanyId) {
+        const snap = await getDocs(query(collection(db, 'companies', fsCompanyId, 'company_memory'), limit(30)));
+        setDocs(
+          snap.docs.map((d) => {
+            const m = d.data() as FsCompanyMemory;
+            return {
+              id: stableNumericId(m.id),
+              companyId: company.id,
+              title: m.title,
+              docType: m.memoryType,
+              content: m.content,
+              allowedDepartments: ['all'],
+              authorName: m.authorName || 'AutoCompany',
+              createdAt: new Date().toISOString(),
+            };
+          }),
+        );
+        return;
+      }
+      const { data: json } = await apiJsonRequest<{ docs?: KnowledgeDoc[] }>(`/api/companies/${company.id}/knowledge`);
+      setDocs(json.docs ?? []);
+    } catch (err) {
+      if (!shouldFallbackToFirestoreClient(err)) {
+        setError(err instanceof Error ? err.message : 'Unable to load company knowledge docs.');
+      }
     }
   };
 
   useEffect(() => {
     void loadDocs();
-  }, [company.id]);
+  }, [company.id, fsCompanyId]);
 
   const handleCeoPlan = async () => {
     setBusyCeo(true);
     setError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/ceo/bootstrap`, { method: 'POST' });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'CEO planning failed');
+      if (fsCompanyId) {
+        const { data } = await apiJsonRequest<{
+          output?: { strategicPlan?: string };
+        }>('/api/ai/ceo-plan', {
+          method: 'POST',
+          timeoutMs: 45_000,
+          body: JSON.stringify({
+            companyName: company.name,
+            industry: company.industry,
+            description: company.description,
+            objectives: company.objectives,
+            initialIdea: company.initialIdea,
+            goals: company.goals,
+            targetCustomers: company.targetCustomers,
+          }),
+        });
+        const plan = data.output?.strategicPlan;
+        if (!plan) throw new Error('CEO plan endpoint returned no strategicPlan text.');
+        await updateCompanyProfile(fsCompanyId, { ceoStrategicPlan: plan });
+        onCompanyChange({ ...company, ceoStrategicPlan: plan });
+        return;
+      }
+      const { data: json } = await apiJsonRequest<{ company: Company }>(
+        `/api/companies/${company.id}/ceo/bootstrap`,
+        { method: 'POST' },
+      );
       onCompanyChange(json.company);
       await loadDocs();
     } catch (err) {
@@ -59,30 +107,56 @@ export function MyCompanyView({
 
   const handleToggleWorkflow = async () => {
     const next = company.workflowStatus === 'active' ? 'paused' : 'active';
-    const res = await authFetch(`/api/companies/${company.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ workflowStatus: next }),
-    });
-    const json = await res.json();
-    if (res.ok) onCompanyChange(json.company);
+    setError(null);
+    try {
+      if (fsCompanyId) {
+        await setCompanyWorkflowStatus(fsCompanyId, next);
+        onCompanyChange({ ...company, workflowStatus: next });
+        return;
+      }
+      const { data: json } = await apiJsonRequest<{ company: Company }>(`/api/companies/${company.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ workflowStatus: next }),
+      });
+      onCompanyChange(json.company);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update workflow status.');
+    }
   };
 
   const handleAddDoc = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch(`/api/companies/${company.id}/knowledge`, {
-      method: 'POST',
-      body: JSON.stringify({
-        title: docTitle,
-        docType,
-        content: docContent,
-        allowedDepartments: ['all'],
-      }),
-    });
-    if (res.ok) {
+    setError(null);
+    try {
+      if (fsCompanyId) {
+        await saveCompanyMemory(fsCompanyId, {
+          title: docTitle,
+          memoryType: docType === 'policy' || docType === 'decision' ? docType : 'fact',
+          content: docContent,
+          tags: [docType],
+          authorName: 'Founder',
+        });
+        setDocModal(false);
+        setDocTitle('');
+        setDocContent('');
+        await loadDocs();
+        return;
+      }
+      await apiJsonRequest(`/api/companies/${company.id}/knowledge`, {
+        method: 'POST',
+        body: JSON.stringify({
+          title: docTitle,
+          docType,
+          content: docContent,
+          allowedDepartments: ['all'],
+        }),
+      });
       setDocModal(false);
       setDocTitle('');
       setDocContent('');
       await loadDocs();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save knowledge document.');
     }
   };
 

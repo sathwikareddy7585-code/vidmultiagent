@@ -18,7 +18,6 @@ import {
   clampStr,
   clampStringArray,
   LIMITS,
-  makeDocId,
   sanitizeCode,
   sanitizeId,
   sanitizeSlug,
@@ -312,7 +311,7 @@ export async function createOrSyncCompanyOrganization(input: CreateCompanyInput)
     }
   }
 
-  const msgId = makeDocId('msg');
+  const msgId = sanitizeId(`${companyId}_init_msg`, 'msg');
   batch2.set(doc(db, 'companies', companyId, 'messages', msgId), {
     id: msgId,
     companyId,
@@ -329,7 +328,7 @@ export async function createOrSyncCompanyOrganization(input: CreateCompanyInput)
     createdAt: serverTimestamp(),
   });
 
-  const memId = makeDocId('mem');
+  const memId = sanitizeId(`${companyId}_init_mem`, 'mem');
   batch2.set(doc(db, 'companies', companyId, 'company_memory', memId), {
     id: memId,
     companyId,
@@ -346,7 +345,7 @@ export async function createOrSyncCompanyOrganization(input: CreateCompanyInput)
     updatedAt: serverTimestamp(),
   });
 
-  const decId = makeDocId('dec');
+  const decId = sanitizeId(`${companyId}_init_dec`, 'dec');
   batch2.set(doc(db, 'companies', companyId, 'decisions', decId), {
     id: decId,
     companyId,
@@ -360,7 +359,7 @@ export async function createOrSyncCompanyOrganization(input: CreateCompanyInput)
     createdAt: serverTimestamp(),
   });
 
-  const notifId = makeDocId('notif');
+  const notifId = sanitizeId(`${companyId}_init_notif`, 'notif');
   batch2.set(doc(db, 'companies', companyId, 'notifications', notifId), {
     id: notifId,
     companyId,
@@ -374,7 +373,7 @@ export async function createOrSyncCompanyOrganization(input: CreateCompanyInput)
     updatedAt: serverTimestamp(),
   });
 
-  const auditId = makeDocId('aud');
+  const auditId = sanitizeId(`${companyId}_init_aud`, 'aud');
   batch2.set(doc(db, 'companies', companyId, 'audit_logs', auditId), {
     id: auditId,
     companyId,

@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from 'react';
+import { collection, getDocs, limit, query } from 'firebase/firestore';
 import { Code2, Cpu, Play, Plus, Sparkles } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { db } from '../../lib/firebase.ts';
+import { createProject, listProjects, stableNumericId, type FsArtifact, type FsProject } from '../../lib/firestore/index.ts';
 import type { Artifact, Company, DevProject, ExecutionCapabilities } from '../../types.ts';
 import { Phase4CommandCenter } from '../dev/Phase4CommandCenter.tsx';
 import { WorkspacePanel } from '../dev/WorkspacePanel.tsx';
@@ -40,15 +43,83 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
   const [artifactError, setArtifactError] = useState<string | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
 
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+  const [firestoreMode, setFirestoreMode] = useState(Boolean(fsCompanyId));
+
+  const mapFsProjectToDev = (p: FsProject): DevProject => ({
+    id: stableNumericId(p.id),
+    companyId: company.id,
+    name: p.name,
+    slug: p.id,
+    idea: p.description || '',
+    requirementsOverride: null,
+    techStack: (p.techStack?.includes('fastapi') ? 'react-fastapi-sqlite' : 'react-node-sqlite') as DevProject['techStack'],
+    workspaceRelPath: `firestore://projects/${p.id}`,
+    status: (p.status === 'planned' ? 'queued' : p.status === 'active' ? 'running' : p.status) as DevProject['status'],
+    currentStage: p.currentStage || 'initialized',
+    executionMode: 'browser_export',
+    previewUrl: null,
+    previewStatus: 'stopped',
+    healthStatus: 'unknown',
+    maxToolCallsPerStep: 1,
+    maxDebugRetries: 1,
+    totalToolCalls: 0,
+    totalInputChars: 0,
+    totalOutputChars: 0,
+    estimatedCostUsd: '0',
+    errorMessage: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+
+  const loadDevProjectsFromFirestore = async (targetFsId: string) => {
+    const items = await listProjects(targetFsId, 50);
+    setDevProjects(items.map(mapFsProjectToDev));
+    setCapabilities({
+      nodeVersion: null,
+      npmAvailable: false,
+      pythonVersion: null,
+      pythonHasPip: false,
+      pythonHasFastApi: false,
+      pythonHasPytest: false,
+      gitVersion: null,
+      localSandboxEnabled: false,
+      dockerAvailable: false,
+      externalWorkerConfigured: false,
+      activeMode: 'unavailable',
+      limitations: [
+        'Running in Cloud Firestore + Vercel Serverless mode. Nested Docker/FastAPI sandbox workspaces are unavailable here; use Phase 4 Execution Engine for real AI artifacts & browser ZIP export.',
+      ],
+    });
+    setFirestoreMode(true);
+  };
+
   const loadDevProjects = async () => {
     setLoadingDev(true);
+    setDevError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/dev-projects`);
-      const json = await res.json();
-      if (res.ok) {
-        setDevProjects(json.devProjects ?? []);
-        setCapabilities(json.capabilities ?? null);
+      if (fsCompanyId) {
+        await loadDevProjectsFromFirestore(fsCompanyId);
+        return;
       }
+      const { data: json } = await apiJsonRequest<{
+        devProjects?: DevProject[];
+        capabilities?: ExecutionCapabilities | null;
+      }>(`/api/companies/${company.id}/dev-projects`);
+      setDevProjects(json.devProjects ?? []);
+      setCapabilities(json.capabilities ?? null);
+      setFirestoreMode(false);
+    } catch (err) {
+      if (shouldFallbackToFirestoreClient(err) && fsCompanyId) {
+        try {
+          await loadDevProjectsFromFirestore(fsCompanyId);
+          return;
+        } catch (fsErr) {
+          setDevError(fsErr instanceof Error ? fsErr.message : 'Unable to load Firestore projects.');
+          return;
+        }
+      }
+      setDevError(err instanceof Error ? err.message : 'Unable to load development projects.');
     } finally {
       setLoadingDev(false);
     }
@@ -56,10 +127,42 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
 
   const loadArtifacts = async () => {
     setLoadingArtifacts(true);
+    setArtifactError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/artifacts`);
-      const json = await res.json();
-      if (res.ok) setArtifacts(json.artifacts ?? []);
+      if (fsCompanyId || firestoreMode) {
+        const targetId = fsCompanyId;
+        if (!targetId) {
+          setArtifacts([]);
+          return;
+        }
+        const projects = await listProjects(targetId, 5);
+        const loaded: Artifact[] = [];
+        for (const p of projects) {
+          const snap = await getDocs(query(collection(db, 'companies', targetId, 'projects', p.id, 'artifacts'), limit(15)));
+          for (const d of snap.docs) {
+            const a = d.data() as FsArtifact;
+            loaded.push({
+              id: stableNumericId(a.id),
+              companyId: company.id,
+              projectId: stableNumericId(p.id),
+              title: a.title || a.path || a.id,
+              artifactType: a.artifactType,
+              content: a.contentPreview || '',
+              language: null,
+              createdByName: a.createdByName || 'AutoCompany',
+              reviewStatus: 'pending',
+              isExecuted: false,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        }
+        setArtifacts(loaded);
+        return;
+      }
+      const { data: json } = await apiJsonRequest<{ artifacts?: Artifact[] }>(`/api/companies/${company.id}/artifacts`);
+      setArtifacts(json.artifacts ?? []);
+    } catch (err) {
+      setArtifactError(err instanceof Error ? err.message : 'Unable to load artifacts.');
     } finally {
       setLoadingArtifacts(false);
     }
@@ -67,11 +170,11 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
 
   useEffect(() => {
     void loadDevProjects();
-  }, [company.id, refreshKey]);
+  }, [company.id, fsCompanyId, refreshKey]);
 
   useEffect(() => {
     if (section === 'artifacts') void loadArtifacts();
-  }, [company.id, section]);
+  }, [company.id, fsCompanyId, section]);
 
   const handleCreateDevProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,23 +182,56 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
     setCreating(true);
     setDevError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/dev-projects`, {
-        method: 'POST',
-        body: JSON.stringify({
+      if (fsCompanyId || firestoreMode) {
+        if (!fsCompanyId) {
+          throw new Error('Sync your company to Cloud Firestore in Readiness settings before creating projects.');
+        }
+        await createProject(fsCompanyId, {
           name: projName.trim(),
-          idea: projIdea.trim(),
+          description: projIdea.trim(),
           techStack,
-          executionStyle,
-          autoStart,
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to create project workspace');
+          priority: 'high',
+        });
+        setProjName('');
+        setProjIdea('');
+        await loadDevProjectsFromFirestore(fsCompanyId);
+        return;
+      }
+      const { data: json } = await apiJsonRequest<{ devProject?: { id?: number } }>(
+        `/api/companies/${company.id}/dev-projects`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: projName.trim(),
+            idea: projIdea.trim(),
+            techStack,
+            executionStyle,
+            autoStart,
+          }),
+        },
+      );
       setProjName('');
       setProjIdea('');
       await loadDevProjects();
       if (json.devProject?.id) setSelectedDevProjectId(json.devProject.id);
     } catch (err) {
+      if (shouldFallbackToFirestoreClient(err) && fsCompanyId) {
+        try {
+          await createProject(fsCompanyId, {
+            name: projName.trim(),
+            description: projIdea.trim(),
+            techStack,
+            priority: 'high',
+          });
+          setProjName('');
+          setProjIdea('');
+          await loadDevProjectsFromFirestore(fsCompanyId);
+          return;
+        } catch (fsErr) {
+          setDevError(fsErr instanceof Error ? fsErr.message : 'Unable to create Firestore project.');
+          return;
+        }
+      }
       setDevError(err instanceof Error ? err.message : 'Unable to create project workspace');
     } finally {
       setCreating(false);
@@ -105,15 +241,17 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
   const handleRunPipeline = async (e: React.FormEvent) => {
     e.preventDefault();
     if (brief.trim().length < 10) return;
+    if (fsCompanyId || firestoreMode) {
+      setArtifactError('Legacy Express artifact pipeline is not available in serverless mode. Switch to the "Phase 4 Execution Engine" tab to run real serverless AI steps and save artifacts to Cloud Firestore.');
+      return;
+    }
     setRunningPipeline(true);
     setArtifactError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/product-pipeline`, {
+      await apiJsonRequest(`/api/companies/${company.id}/product-pipeline`, {
         method: 'POST',
         body: JSON.stringify({ featureBrief: brief }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Pipeline failed');
       setBrief('');
       await loadArtifacts();
     } catch (err) {
@@ -331,7 +469,13 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
                         <td className="px-5 py-3">
                           <button
                             type="button"
-                            onClick={() => setSelectedDevProjectId(p.id)}
+                            onClick={() => {
+                              if (firestoreMode) {
+                                setSection('phase4');
+                              } else {
+                                setSelectedDevProjectId(p.id);
+                              }
+                            }}
                             className="text-left font-medium text-slate-900 dark:text-slate-100 hover:text-indigo-500"
                           >
                             {p.name}

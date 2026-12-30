@@ -96,6 +96,11 @@ import {
   getPhase4RunState,
   startPhase4AutonomousRun,
 } from './src/server/agentRuntimeEngine.ts';
+import capabilitiesHandler from './api/capabilities.ts';
+import aiProbeHandler from './api/ai/probe.ts';
+import aiStepHandler from './api/ai/step.ts';
+import aiCeoPlanHandler from './api/ai/ceo-plan.ts';
+import type { ServerlessRequest, ServerlessResponse } from './api/_lib/http.ts';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -2317,6 +2322,27 @@ app.post('/api/companies/:companyId/dev-projects/:devProjectId/request-deploy', 
   } catch (error) {
     sendError(res, error, 'Failed to request deployment approval');
   }
+});
+
+// Serverless-compatible API endpoints shared with Vercel deployment
+const wrapServerless =
+  (fn: (req: ServerlessRequest, res: ServerlessResponse) => Promise<void>) =>
+  (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    void fn(req as unknown as ServerlessRequest, res as unknown as ServerlessResponse).catch(next);
+  };
+
+app.all('/api/capabilities', wrapServerless(capabilitiesHandler));
+app.all('/api/ai/probe', wrapServerless(aiProbeHandler));
+app.all('/api/ai/step', wrapServerless(aiStepHandler));
+app.all('/api/ai/ceo-plan', wrapServerless(aiCeoPlanHandler));
+
+// Strict JSON 404 catch-all so /api/* never falls through to Vite source serving or SPA index.html
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    ok: false,
+    code: 'API_ENDPOINT_MISSING',
+    error: `API endpoint "${req.originalUrl}" not found.`,
+  });
 });
 
 // Global JSON error handler for malformed payloads or unexpected middleware errors

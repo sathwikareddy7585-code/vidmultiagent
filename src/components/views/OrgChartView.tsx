@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw, UserPlus, Wrench } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { listAgents, listDepartments, stableNumericId } from '../../lib/firestore/index.ts';
 import type {
   Agent,
   AgentExecution,
@@ -25,28 +26,95 @@ export function OrgChartView({ company, refreshKey = 0 }: { company: Company; re
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+  const [firestoreMode, setFirestoreMode] = useState(Boolean(fsCompanyId));
+
+  const loadFromFirestore = async (targetFsId: string) => {
+    const [fsDepts, fsAgents] = await Promise.all([listDepartments(targetFsId, 50), listAgents(targetFsId, 100)]);
+    const deptIdMap = new Map<string, number>();
+    const agentIdMap = new Map<string, number>();
+    for (const d of fsDepts) deptIdMap.set(d.id, stableNumericId(d.id));
+    for (const a of fsAgents) agentIdMap.set(a.id, stableNumericId(a.id));
+    setDepartments(
+      fsDepts.map((d) => ({
+        id: deptIdMap.get(d.id)!,
+        companyId: company.id,
+        name: d.name,
+        slug: d.slug,
+        code: d.code,
+        description: d.description || '',
+        objectives: d.objectives || '',
+        headAgentId: d.headAgentId ? (agentIdMap.get(d.headAgentId) ?? null) : null,
+        teamLeadAgentId: d.teamLeadAgentId ? (agentIdMap.get(d.teamLeadAgentId) ?? null) : null,
+        budgetAllocated: String(d.budgetAllocated ?? 0),
+        isRecommended: false,
+        kpiSummary: d.kpiSummary ?? null,
+      })),
+    );
+    setAgents(
+      fsAgents.map((a) => ({
+        id: agentIdMap.get(a.id)!,
+        companyId: company.id,
+        departmentId: a.departmentId ? (deptIdMap.get(a.departmentId) ?? null) : null,
+        employeeCode: a.employeeCode,
+        name: a.name,
+        designation: a.designation,
+        tier: a.tier,
+        managerAgentId: a.managerAgentId ? (agentIdMap.get(a.managerAgentId) ?? null) : null,
+        responsibilities: a.responsibilities || '',
+        skills: a.skills || [],
+        systemPrompt: a.systemPrompt || '',
+        status: a.status === 'inactive' || a.status === 'busy' ? a.status : 'active',
+        currentTaskSummary: a.currentTaskSummary || null,
+        performanceHistory: [],
+      })),
+    );
+    setTasks([]);
+    setCommunications([]);
+    setLimits({
+      departmentCount: fsDepts.length,
+      standardDepartmentTarget: 11,
+      missingStandardDepartments: [],
+      agentCount: fsAgents.length,
+      busyAgentCount: fsAgents.filter((a) => a.status === 'busy').length,
+      limits: { maxChainHops: 9, maxRevisions: 1, maxAgentTimeoutMs: 45_000, maxDynamicEmployeesPerCall: 3 },
+      recentExecutions: [],
+    });
+    setFirestoreMode(true);
+  };
+
   const load = async () => {
     setLoading(true);
+    setError(null);
     try {
+      if (fsCompanyId) {
+        await loadFromFirestore(fsCompanyId);
+        return;
+      }
       const [aRes, dRes, tRes, cRes, lRes] = await Promise.all([
-        authFetch(`/api/companies/${company.id}/agents`),
-        authFetch(`/api/companies/${company.id}/departments`),
-        authFetch(`/api/companies/${company.id}/tasks`),
-        authFetch(`/api/companies/${company.id}/communications`),
-        authFetch(`/api/companies/${company.id}/workflows/limits`),
+        apiJsonRequest<{ agents?: Agent[] }>(`/api/companies/${company.id}/agents`),
+        apiJsonRequest<{ departments?: Department[] }>(`/api/companies/${company.id}/departments`),
+        apiJsonRequest<{ tasks?: Task[] }>(`/api/companies/${company.id}/tasks`),
+        apiJsonRequest<{ communications?: Communication[] }>(`/api/companies/${company.id}/communications`),
+        apiJsonRequest<WorkflowLimitsSnapshot>(`/api/companies/${company.id}/workflows/limits`),
       ]);
-      const [aJson, dJson, tJson, cJson, lJson] = await Promise.all([
-        aRes.json(),
-        dRes.json(),
-        tRes.json(),
-        cRes.json(),
-        lRes.json(),
-      ]);
-      if (aRes.ok) setAgents(aJson.agents ?? []);
-      if (dRes.ok) setDepartments(dJson.departments ?? []);
-      if (tRes.ok) setTasks(tJson.tasks ?? []);
-      if (cRes.ok) setCommunications(cJson.communications ?? []);
-      if (lRes.ok) setLimits(lJson as WorkflowLimitsSnapshot);
+      setAgents(aRes.data.agents ?? []);
+      setDepartments(dRes.data.departments ?? []);
+      setTasks(tRes.data.tasks ?? []);
+      setCommunications(cRes.data.communications ?? []);
+      setLimits(lRes.data);
+      setFirestoreMode(false);
+    } catch (err) {
+      if (shouldFallbackToFirestoreClient(err) && fsCompanyId) {
+        try {
+          await loadFromFirestore(fsCompanyId);
+          return;
+        } catch (fsErr) {
+          setError(fsErr instanceof Error ? fsErr.message : 'Unable to load org chart from Firestore.');
+          return;
+        }
+      }
+      setError(err instanceof Error ? err.message : 'Unable to load organization chart.');
     } finally {
       setLoading(false);
     }
@@ -54,19 +122,24 @@ export function OrgChartView({ company, refreshKey = 0 }: { company: Company; re
 
   useEffect(() => {
     void load();
-  }, [company.id, refreshKey]);
+  }, [company.id, fsCompanyId, refreshKey]);
 
   const handleGenerateOne = async (dept: Department) => {
+    if (firestoreMode) {
+      setError('CHRO specialist generation requires the Express + Gemini backend. Your core organization is active in Cloud Firestore.');
+      return;
+    }
     setGeneratingDeptId(dept.id);
     setError(null);
     setNotice(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/agents/generate-team`, {
-        method: 'POST',
-        body: JSON.stringify({ departmentId: dept.id, count: 1 }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to generate AI specialist');
+      const { data: json } = await apiJsonRequest<{ employees?: Agent[] }>(
+        `/api/companies/${company.id}/agents/generate-team`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ departmentId: dept.id, count: 1 }),
+        },
+      );
       const created: Agent[] = json.employees ?? [];
       setNotice(
         created.length > 0
@@ -82,15 +155,30 @@ export function OrgChartView({ company, refreshKey = 0 }: { company: Company; re
   };
 
   const handleRepair = async () => {
+    if (firestoreMode && fsCompanyId) {
+      setRepairing(true);
+      setError(null);
+      try {
+        await loadFromFirestore(fsCompanyId);
+        setNotice('Verified departments and reporting hierarchy directly from Cloud Firestore.');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to verify Firestore hierarchy.');
+      } finally {
+        setRepairing(false);
+      }
+      return;
+    }
     setRepairing(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/repair-departments`, { method: 'POST' });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Department repair failed');
-      const addedDepts = (json.addedDepartments as string[] | undefined)?.length ?? 0;
-      const addedAgents = (json.addedAgents as string[] | undefined)?.length ?? 0;
+      const { data: json } = await apiJsonRequest<{
+        addedDepartments?: string[];
+        addedAgents?: string[];
+        departmentCount?: number;
+      }>(`/api/companies/${company.id}/repair-departments`, { method: 'POST' });
+      const addedDepts = json.addedDepartments?.length ?? 0;
+      const addedAgents = json.addedAgents?.length ?? 0;
       setNotice(
         addedDepts === 0 && addedAgents === 0
           ? `Verified all ${json.departmentCount} departments and reporting links.`

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Download, Sparkles } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
 import type { Company, CompanyReport } from '../../types.ts';
 import {
   EmptyState,
@@ -31,28 +31,49 @@ export function ReportsView({ company }: { company: Company }) {
   const [selected, setSelected] = useState<CompanyReport | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+
   const load = async () => {
     setLoading(true);
-    const res = await authFetch(`/api/companies/${company.id}/reports`);
-    const json = await res.json();
-    if (res.ok) setReports(json.reports ?? []);
-    setLoading(false);
+    setError(null);
+    if (fsCompanyId) {
+      setReports([]);
+      setLoading(false);
+      return;
+    }
+    try {
+      const { data: json } = await apiJsonRequest<{ reports?: CompanyReport[] }>(
+        `/api/companies/${company.id}/reports`,
+      );
+      setReports(json.reports ?? []);
+    } catch (err) {
+      if (!shouldFallbackToFirestoreClient(err)) {
+        setError(err instanceof Error ? err.message : 'Unable to load reports.');
+      }
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
     void load();
-  }, [company.id]);
+  }, [company.id, fsCompanyId]);
 
   const handleGenerate = async () => {
+    if (fsCompanyId) {
+      setError('Executive report generation endpoint requires the Express backend. Use Product Development → Phase 4 Execution Engine for real serverless AI briefings saved to Firestore.');
+      return;
+    }
     setGenerating(true);
     setError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/reports/generate`, {
-        method: 'POST',
-        body: JSON.stringify({ reportType }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Report generation failed');
+      const { data: json } = await apiJsonRequest<{ report: CompanyReport }>(
+        `/api/companies/${company.id}/reports/generate`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reportType }),
+        },
+      );
       await load();
       setSelected(json.report);
     } catch (err) {

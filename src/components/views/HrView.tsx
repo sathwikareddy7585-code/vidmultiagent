@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
 import type { Company, HrRecord } from '../../types.ts';
 import {
   FieldLabel,
@@ -24,31 +24,53 @@ export function HrView({ company }: { company: Company }) {
   const [targetRole, setTargetRole] = useState('');
   const [summary, setSummary] = useState('');
 
+  const [error, setError] = useState<string | null>(null);
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+
   const load = async () => {
     setLoading(true);
-    const res = await authFetch(`/api/companies/${company.id}/hr`);
-    const json = await res.json();
-    if (res.ok) setRecords(json.records ?? []);
-    setLoading(false);
+    setError(null);
+    if (fsCompanyId) {
+      setRecords([]);
+      setLoading(false);
+      return;
+    }
+    try {
+      const { data: json } = await apiJsonRequest<{ records?: HrRecord[] }>(`/api/companies/${company.id}/hr`);
+      setRecords(json.records ?? []);
+    } catch (err) {
+      if (!shouldFallbackToFirestoreClient(err)) {
+        setError(err instanceof Error ? err.message : 'Unable to load HR records.');
+      }
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
     void load();
-  }, [company.id]);
+  }, [company.id, fsCompanyId]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch(`/api/companies/${company.id}/hr`, {
-      method: 'POST',
-      body: JSON.stringify({ recordType, title, candidateOrAgentName, targetRole, summary, stage: 'planned' }),
-    });
-    if (res.ok) {
+    if (fsCompanyId) {
+      setError('HR record persistence requires the Express backend in this version.');
+      return;
+    }
+    setError(null);
+    try {
+      await apiJsonRequest(`/api/companies/${company.id}/hr`, {
+        method: 'POST',
+        body: JSON.stringify({ recordType, title, candidateOrAgentName, targetRole, summary, stage: 'planned' }),
+      });
       setCreateOpen(false);
       setTitle('');
       setCandidateOrAgentName('');
       setTargetRole('');
       setSummary('');
       await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to create HR record.');
     }
   };
 
@@ -66,6 +88,12 @@ export function HrView({ company }: { company: Company }) {
           </PrimaryButton>
         }
       />
+
+      {error && (
+        <div className="p-3 rounded-md border border-rose-500/30 bg-rose-500/10 text-sm text-rose-700 dark:text-rose-300">
+          {error}
+        </div>
+      )}
 
       <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#101624] overflow-hidden">
         <table className="w-full text-left border-collapse text-sm">

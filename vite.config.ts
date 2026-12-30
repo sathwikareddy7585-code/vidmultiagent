@@ -1,11 +1,43 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import {execSync} from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
-export default defineConfig(() => {
+function resolveBuildMeta() {
+  let pkgVersion = '0.0.0';
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')) as {version?: string};
+    if (pkg.version) pkgVersion = pkg.version;
+  } catch {
+    pkgVersion = '0.0.0';
+  }
+  const envCommit = (process.env.VERCEL_GIT_COMMIT_SHA || process.env.GITHUB_SHA || '').trim();
+  let commit = envCommit ? envCommit.slice(0, 7) : '';
+  if (!commit) {
+    try {
+      commit = execSync('git rev-parse --short HEAD', {stdio: ['ignore', 'pipe', 'ignore']}).toString().trim();
+    } catch {
+      commit = 'uncommitted';
+    }
+  }
+  const buildTime = new Date().toISOString();
   return {
+    version: `${pkgVersion}+${commit}.${buildTime.slice(0, 10).replace(/-/g, '')}`,
+    commit,
+    buildTime,
+  };
+}
+
+export default defineConfig(() => {
+  const buildMeta = resolveBuildMeta();
+  return {
+    define: {
+      __APP_VERSION__: JSON.stringify(buildMeta.version),
+      __APP_COMMIT__: JSON.stringify(buildMeta.commit),
+      __BUILD_TIME__: JSON.stringify(buildMeta.buildTime),
+    },
     plugins: [
       react(),
       tailwindcss(),

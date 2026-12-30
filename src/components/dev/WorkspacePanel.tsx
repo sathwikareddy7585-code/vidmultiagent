@@ -17,7 +17,8 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
-import { authFetch, getAuthToken } from '../../lib/firebase.ts';
+import { apiJsonRequest, isJsonContentType, safeParseJsonResponse } from '../../lib/apiClient.ts';
+import { getAuthToken } from '../../lib/firebase.ts';
 import type { Company, DevProjectSnapshot } from '../../types.ts';
 import { PrimaryButton, SecondaryButton, StatusText, inputClassName } from '../ui.tsx';
 
@@ -56,10 +57,10 @@ export function WorkspacePanel({
 
   const loadSnapshot = async () => {
     try {
-      const res = await authFetch(`/api/companies/${company.id}/dev-projects/${devProjectId}`);
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to load workspace');
-      setSnap(json as DevProjectSnapshot);
+      const { data: json } = await apiJsonRequest<DevProjectSnapshot>(
+        `/api/companies/${company.id}/dev-projects/${devProjectId}`,
+      );
+      setSnap(json);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load workspace');
@@ -84,12 +85,11 @@ export function WorkspacePanel({
   const openFile = async (relPath: string) => {
     setSelectedPath(relPath);
     try {
-      const res = await authFetch(
-        `/api/companies/${company.id}/dev-projects/${devProjectId}/file?path=${encodeURIComponent(relPath)}`,
-      );
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to read file');
-      setFileContent(json.file.content ?? '');
+      const { data: json } = await apiJsonRequest<{
+        file: { content?: string };
+        versions?: Array<{ version: number; authorAgent: string; changeSummary: string; createdAt: string }>;
+      }>(`/api/companies/${company.id}/dev-projects/${devProjectId}/file?path=${encodeURIComponent(relPath)}`);
+      setFileContent(json.file?.content ?? '');
       setFileVersions(json.versions ?? []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to open file');
@@ -102,17 +102,18 @@ export function WorkspacePanel({
     setNotice(null);
     setError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/dev-projects/${devProjectId}/file`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          path: selectedPath,
-          content: fileContent,
-          changeSummary: 'Edited in Live Development Workspace',
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to save file');
-      setNotice(`Saved ${selectedPath} (v${json.saved.version})`);
+      const { data: json } = await apiJsonRequest<{ saved?: { version?: number } }>(
+        `/api/companies/${company.id}/dev-projects/${devProjectId}/file`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            path: selectedPath,
+            content: fileContent,
+            changeSummary: 'Edited in Live Development Workspace',
+          }),
+        },
+      );
+      setNotice(`Saved ${selectedPath} (v${json.saved?.version ?? '?'})`);
       await openFile(selectedPath);
       await loadSnapshot();
     } catch (err) {
@@ -127,12 +128,13 @@ export function WorkspacePanel({
     setError(null);
     setNotice(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/dev-projects/${devProjectId}${path}`, {
-        method: 'POST',
-        body: body ? JSON.stringify(body) : undefined,
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || `${label} failed`);
+      const { data: json } = await apiJsonRequest<Record<string, unknown>>(
+        `/api/companies/${company.id}/dev-projects/${devProjectId}${path}`,
+        {
+          method: 'POST',
+          body: body ? JSON.stringify(body) : undefined,
+        },
+      );
       setNotice(`${label} succeeded.`);
       await loadSnapshot();
       return json;
@@ -147,9 +149,9 @@ export function WorkspacePanel({
   const loadGitDiff = async () => {
     setBusyAction('git-diff');
     try {
-      const res = await authFetch(`/api/companies/${company.id}/dev-projects/${devProjectId}/git-diff`);
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to load git diff');
+      const { data: json } = await apiJsonRequest<{ statusOutput?: string; diffOutput?: string }>(
+        `/api/companies/${company.id}/dev-projects/${devProjectId}/git-diff`,
+      );
       setGitStatus(json.statusOutput ?? '');
       setGitDiff(json.diffOutput ?? '');
     } catch (err) {
@@ -161,11 +163,22 @@ export function WorkspacePanel({
 
   const handleDownloadZip = async () => {
     try {
+      const urlPath = `/api/companies/${company.id}/dev-projects/${devProjectId}/export`;
       const token = await getAuthToken();
-      const res = await fetch(`/api/companies/${company.id}/dev-projects/${devProjectId}/export`, {
+      const res = await fetch(urlPath, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!res.ok) throw new Error('Export failed');
+      if (!res.ok || isJsonContentType(res)) {
+        if (isJsonContentType(res)) {
+          const errData = await safeParseJsonResponse<{ error?: string }>(res, urlPath);
+          throw new Error(errData.error || `Export failed (HTTP ${res.status}).`);
+        }
+        throw new Error(`Export endpoint returned HTTP ${res.status}.`);
+      }
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('zip') && !ct.includes('octet-stream')) {
+        throw new Error(`Export endpoint returned unexpected content-type "${ct || 'unknown'}".`);
+      }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');

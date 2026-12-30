@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Play, Plus, ShieldCheck } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { collection, getDocs, limit, query } from 'firebase/firestore';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { db } from '../../lib/firebase.ts';
+import { createTask as fsCreateTask, listAgents, listDepartments, listProjects, stableNumericId, type FsTask } from '../../lib/firestore/index.ts';
 import type { Agent, Company, Department, Task } from '../../types.ts';
 import {
   FieldLabel,
@@ -34,54 +37,170 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
   const [priority, setPriority] = useState<Task['priority']>('medium');
   const [dueDate, setDueDate] = useState('');
 
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+  const [firestoreMode, setFirestoreMode] = useState(Boolean(fsCompanyId));
+
+  const loadFromFirestore = async (targetFsId: string) => {
+    const [fsAgents, fsDepts, fsProjects] = await Promise.all([
+      listAgents(targetFsId, 100),
+      listDepartments(targetFsId, 50),
+      listProjects(targetFsId, 10),
+    ]);
+    const agentMap = new Map<string, number>();
+    const deptMap = new Map<string, number>();
+    for (const a of fsAgents) agentMap.set(a.id, stableNumericId(a.id));
+    for (const d of fsDepts) deptMap.set(d.id, stableNumericId(d.id));
+    const loadedTasks: Task[] = [];
+    for (const p of fsProjects.slice(0, 5)) {
+      const snap = await getDocs(query(collection(db, 'companies', targetFsId, 'projects', p.id, 'tasks'), limit(20)));
+      for (const docSnap of snap.docs) {
+        const t = docSnap.data() as FsTask;
+        loadedTasks.push({
+          id: stableNumericId(t.id),
+          companyId: company.id,
+          projectId: stableNumericId(p.id),
+          departmentId: t.departmentId ? (deptMap.get(t.departmentId) ?? null) : null,
+          assigneeAgentId: t.assigneeAgentId ? (agentMap.get(t.assigneeAgentId) ?? null) : null,
+          reviewerAgentId: null,
+          title: t.title,
+          description: t.description || '',
+          priority: t.priority,
+          status: (t.status === 'cancelled' ? 'rejected' : t.status) as Task['status'],
+          resultOutput: null,
+          reviewNotes: null,
+          dueDate: null,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+    setTasks(loadedTasks);
+    setAgents(
+      fsAgents.map((a) => ({
+        id: agentMap.get(a.id)!,
+        companyId: company.id,
+        departmentId: a.departmentId ? (deptMap.get(a.departmentId) ?? null) : null,
+        employeeCode: a.employeeCode,
+        name: a.name,
+        designation: a.designation,
+        tier: a.tier,
+        managerAgentId: null,
+        responsibilities: a.responsibilities || '',
+        skills: a.skills || [],
+        systemPrompt: a.systemPrompt || '',
+        status: a.status === 'inactive' || a.status === 'busy' ? a.status : 'active',
+        currentTaskSummary: a.currentTaskSummary || null,
+        performanceHistory: [],
+      })),
+    );
+    setDepartments(
+      fsDepts.map((d) => ({
+        id: deptMap.get(d.id)!,
+        companyId: company.id,
+        name: d.name,
+        slug: d.slug,
+        code: d.code,
+        description: d.description || '',
+        objectives: d.objectives || '',
+        headAgentId: null,
+        teamLeadAgentId: null,
+        budgetAllocated: String(d.budgetAllocated ?? 0),
+        isRecommended: false,
+        kpiSummary: d.kpiSummary ?? null,
+      })),
+    );
+    setFirestoreMode(true);
+  };
+
   const load = async () => {
     setLoading(true);
-    const [tRes, aRes, dRes] = await Promise.all([
-      authFetch(`/api/companies/${company.id}/tasks`),
-      authFetch(`/api/companies/${company.id}/agents`),
-      authFetch(`/api/companies/${company.id}/departments`),
-    ]);
-    const [tJson, aJson, dJson] = await Promise.all([tRes.json(), aRes.json(), dRes.json()]);
-    if (tRes.ok) setTasks(tJson.tasks ?? []);
-    if (aRes.ok) setAgents(aJson.agents ?? []);
-    if (dRes.ok) setDepartments(dJson.departments ?? []);
-    setLoading(false);
+    setError(null);
+    try {
+      if (fsCompanyId) {
+        await loadFromFirestore(fsCompanyId);
+        return;
+      }
+      const [tRes, aRes, dRes] = await Promise.all([
+        apiJsonRequest<{ tasks?: Task[] }>(`/api/companies/${company.id}/tasks`),
+        apiJsonRequest<{ agents?: Agent[] }>(`/api/companies/${company.id}/agents`),
+        apiJsonRequest<{ departments?: Department[] }>(`/api/companies/${company.id}/departments`),
+      ]);
+      setTasks(tRes.data.tasks ?? []);
+      setAgents(aRes.data.agents ?? []);
+      setDepartments(dRes.data.departments ?? []);
+      setFirestoreMode(false);
+    } catch (err) {
+      if (shouldFallbackToFirestoreClient(err) && fsCompanyId) {
+        try {
+          await loadFromFirestore(fsCompanyId);
+          return;
+        } catch (fsErr) {
+          setError(fsErr instanceof Error ? fsErr.message : 'Unable to load tasks from Firestore.');
+          return;
+        }
+      }
+      setError(err instanceof Error ? err.message : 'Unable to load tasks.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
     void load();
-  }, [company.id, refreshKey]);
+  }, [company.id, fsCompanyId, refreshKey]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch(`/api/companies/${company.id}/tasks`, {
-      method: 'POST',
-      body: JSON.stringify({
-        title,
-        description,
-        departmentId: deptId ? Number(deptId) : null,
-        assigneeAgentId: assigneeId ? Number(assigneeId) : null,
-        priority,
-        dueDate,
-      }),
-    });
-    if (res.ok) {
+    setError(null);
+    try {
+      if (firestoreMode && fsCompanyId) {
+        const projects = await listProjects(fsCompanyId, 1);
+        if (projects.length === 0) {
+          setError('Create a product project in Product Development before adding tasks in Firestore mode.');
+          return;
+        }
+        await fsCreateTask(fsCompanyId, projects[0].id, {
+          title,
+          description,
+          priority,
+        });
+        setCreateOpen(false);
+        setTitle('');
+        setDescription('');
+        await loadFromFirestore(fsCompanyId);
+        return;
+      }
+      await apiJsonRequest(`/api/companies/${company.id}/tasks`, {
+        method: 'POST',
+        body: JSON.stringify({
+          title,
+          description,
+          departmentId: deptId ? Number(deptId) : null,
+          assigneeAgentId: assigneeId ? Number(assigneeId) : null,
+          priority,
+          dueDate,
+        }),
+      });
       setCreateOpen(false);
       setTitle('');
       setDescription('');
       await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to create task.');
     }
   };
 
   const handleExecute = async (taskId: number) => {
+    if (firestoreMode) {
+      setError('Single-task Express execution is unavailable in serverless mode. Use Product Development → Phase 4 Execution Engine for real serverless AI steps.');
+      return;
+    }
     setRunningId(taskId);
     setError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/tasks/${taskId}/execute`, {
-        method: 'POST',
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Agent execution failed');
+      const { data: json } = await apiJsonRequest<{ task: Task }>(
+        `/api/companies/${company.id}/tasks/${taskId}/execute`,
+        { method: 'POST' },
+      );
       await load();
       setInspectTask(json.task);
     } catch (err) {
@@ -92,14 +211,17 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
   };
 
   const handleReview = async (taskId: number) => {
+    if (firestoreMode) {
+      setError('Express Team Lead review endpoint is unavailable in serverless mode.');
+      return;
+    }
     setReviewingId(taskId);
     setError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/tasks/${taskId}/review`, {
-        method: 'POST',
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Team Lead review failed');
+      const { data: json } = await apiJsonRequest<{ task: Task }>(
+        `/api/companies/${company.id}/tasks/${taskId}/review`,
+        { method: 'POST' },
+      );
       await load();
       setInspectTask(json.task);
     } catch (err) {
@@ -110,13 +232,19 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
   };
 
   const updateStatus = async (taskId: number, status: Task['status']) => {
-    const res = await authFetch(`/api/companies/${company.id}/tasks/${taskId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status }),
-    });
-    if (res.ok) {
+    if (firestoreMode) {
+      setError('Status patching for Firestore tasks uses the Phase 4 workflow runner.');
+      return;
+    }
+    try {
+      await apiJsonRequest(`/api/companies/${company.id}/tasks/${taskId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
       await load();
       setInspectTask(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update task status.');
     }
   };
 

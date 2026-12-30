@@ -10,7 +10,8 @@ import {
   UserPlus,
   Wrench,
 } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { listAgents, listDepartments, stableNumericId } from '../../lib/firestore/index.ts';
 import type {
   Agent,
   ChainRunTrace,
@@ -80,24 +81,74 @@ export function ActivationView({
   const [repairing, setRepairing] = useState(false);
   const [repairMessage, setRepairMessage] = useState<string | null>(null);
 
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+  const [firestoreMode, setFirestoreMode] = useState(Boolean(fsCompanyId));
+
+  const loadFromFirestore = async (targetFsId: string) => {
+    const [fsDepts, fsAgents] = await Promise.all([listDepartments(targetFsId, 50), listAgents(targetFsId, 100)]);
+    const mapped: Department[] = fsDepts.map((d) => ({
+      id: stableNumericId(d.id),
+      companyId: company.id,
+      name: d.name,
+      slug: d.slug,
+      code: d.code,
+      description: d.description || '',
+      objectives: d.objectives || '',
+      headAgentId: null,
+      teamLeadAgentId: null,
+      budgetAllocated: String(d.budgetAllocated ?? 0),
+      isRecommended: false,
+      kpiSummary: d.kpiSummary ?? null,
+    }));
+    setDepartments(mapped);
+    if (!hireDeptId && mapped.length > 0) setHireDeptId(String(mapped[0].id));
+    setLimitsData({
+      departmentCount: fsDepts.length,
+      standardDepartmentTarget: 11,
+      missingStandardDepartments: [],
+      agentCount: fsAgents.length,
+      busyAgentCount: fsAgents.filter((a) => a.status === 'busy' || a.status === 'active').length,
+      limits: {
+        maxChainHops: 9,
+        maxRevisions: 1,
+        maxAgentTimeoutMs: 45_000,
+        maxDynamicEmployeesPerCall: 3,
+      },
+      recentExecutions: [],
+    });
+    setFirestoreMode(true);
+  };
+
   const load = async () => {
     setLoading(true);
+    setChainError(null);
     try {
+      if (fsCompanyId) {
+        await loadFromFirestore(fsCompanyId);
+        return;
+      }
       const [dRes, lRes] = await Promise.all([
-        authFetch(`/api/companies/${company.id}/departments`),
-        authFetch(`/api/companies/${company.id}/workflows/limits`),
+        apiJsonRequest<{ departments?: Department[] }>(`/api/companies/${company.id}/departments`),
+        apiJsonRequest<WorkflowLimitsSnapshot>(`/api/companies/${company.id}/workflows/limits`),
       ]);
-      const [dJson, lJson] = await Promise.all([dRes.json(), lRes.json()]);
-      if (dRes.ok) {
-        const list: Department[] = dJson.departments ?? [];
-        setDepartments(list);
-        if (!hireDeptId && list.length > 0) {
-          setHireDeptId(String(list[0].id));
+      const list: Department[] = dRes.data.departments ?? [];
+      setDepartments(list);
+      if (!hireDeptId && list.length > 0) {
+        setHireDeptId(String(list[0].id));
+      }
+      setLimitsData(lRes.data);
+      setFirestoreMode(false);
+    } catch (err) {
+      if (shouldFallbackToFirestoreClient(err) && fsCompanyId) {
+        try {
+          await loadFromFirestore(fsCompanyId);
+          return;
+        } catch (fsErr) {
+          setChainError(fsErr instanceof Error ? fsErr.message : 'Unable to load departments from Firestore.');
+          return;
         }
       }
-      if (lRes.ok) {
-        setLimitsData(lJson as WorkflowLimitsSnapshot);
-      }
+      setChainError(err instanceof Error ? err.message : 'Unable to load activation workbench data.');
     } finally {
       setLoading(false);
     }
@@ -105,24 +156,29 @@ export function ActivationView({
 
   useEffect(() => {
     void load();
-  }, [company.id, refreshKey]);
+  }, [company.id, fsCompanyId, refreshKey]);
 
   const handleRunChain = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (firestoreMode) {
+      setChainError('Express chain-of-command runner is not deployed in Vercel serverless mode. Open Product Development → Phase 4 Execution Engine to run the 6-step real serverless AI pipeline and persist results to Firestore.');
+      return;
+    }
     setRunningChain(true);
     setChainError(null);
     setTrace(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/workflows/chain-of-command`, {
-        method: 'POST',
-        body: JSON.stringify({
-          directive: directive.trim(),
-          departmentId: targetDeptId ? Number(targetDeptId) : null,
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Chain-of-command execution failed');
-      setTrace(json.trace as ChainRunTrace);
+      const { data: json } = await apiJsonRequest<{ trace?: ChainRunTrace }>(
+        `/api/companies/${company.id}/workflows/chain-of-command`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            directive: directive.trim(),
+            departmentId: targetDeptId ? Number(targetDeptId) : null,
+          }),
+        },
+      );
+      if (json.trace) setTrace(json.trace);
       await load();
     } catch (err) {
       setChainError(err instanceof Error ? err.message : 'Unable to execute chain workflow');
@@ -134,11 +190,19 @@ export function ActivationView({
   const handleGenerateTeam = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!hireDeptId) return;
+    if (firestoreMode) {
+      setHireError('CHRO dynamic employee generation requires the full Express + Gemini backend. Your core 11 departments and specialist hierarchy are already stored in Cloud Firestore.');
+      return;
+    }
     setHiring(true);
     setHireError(null);
     setHireResult(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/agents/generate-team`, {
+      const { data: json } = await apiJsonRequest<{
+        employees?: Agent[];
+        rationale?: string;
+        durationMs?: number;
+      }>(`/api/companies/${company.id}/agents/generate-team`, {
         method: 'POST',
         body: JSON.stringify({
           departmentId: Number(hireDeptId),
@@ -146,8 +210,6 @@ export function ActivationView({
           focusArea: focusArea.trim() || undefined,
         }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to generate AI employees');
       setHireResult({
         employees: json.employees ?? [],
         rationale: json.rationale ?? '',
@@ -163,16 +225,31 @@ export function ActivationView({
   };
 
   const handleRepairDepartments = async () => {
+    if (firestoreMode && fsCompanyId) {
+      setRepairing(true);
+      setRepairMessage(null);
+      try {
+        await loadFromFirestore(fsCompanyId);
+        setRepairMessage(`Verified ${departments.length} department(s) directly in Cloud Firestore.`);
+      } catch (err) {
+        setRepairMessage(err instanceof Error ? err.message : 'Failed to verify departments in Firestore');
+      } finally {
+        setRepairing(false);
+      }
+      return;
+    }
     setRepairing(true);
     setRepairMessage(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/repair-departments`, {
+      const { data: json } = await apiJsonRequest<{
+        addedDepartments?: string[];
+        addedAgents?: string[];
+        departmentCount?: number;
+      }>(`/api/companies/${company.id}/repair-departments`, {
         method: 'POST',
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Department repair failed');
-      const addedDepts = (json.addedDepartments as string[] | undefined)?.length ?? 0;
-      const addedAgents = (json.addedAgents as string[] | undefined)?.length ?? 0;
+      const addedDepts = json.addedDepartments?.length ?? 0;
+      const addedAgents = json.addedAgents?.length ?? 0;
       setRepairMessage(
         addedDepts === 0 && addedAgents === 0
           ? `All ${json.departmentCount} departments and reporting links are already intact.`

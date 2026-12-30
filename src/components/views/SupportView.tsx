@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Sparkles } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
 import type { Company, SupportTicket } from '../../types.ts';
 import {
   FieldLabel,
@@ -26,54 +26,84 @@ export function SupportView({ company }: { company: Company }) {
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState('medium');
 
+  const [error, setError] = useState<string | null>(null);
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+
   const load = async () => {
     setLoading(true);
-    const res = await authFetch(`/api/companies/${company.id}/support`);
-    const json = await res.json();
-    if (res.ok) setTickets(json.tickets ?? []);
-    setLoading(false);
+    setError(null);
+    if (fsCompanyId) {
+      setTickets([]);
+      setLoading(false);
+      return;
+    }
+    try {
+      const { data: json } = await apiJsonRequest<{ tickets?: SupportTicket[] }>(`/api/companies/${company.id}/support`);
+      setTickets(json.tickets ?? []);
+    } catch (err) {
+      if (!shouldFallbackToFirestoreClient(err)) {
+        setError(err instanceof Error ? err.message : 'Unable to load support tickets.');
+      }
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
     void load();
-  }, [company.id]);
+  }, [company.id, fsCompanyId]);
 
   const handleDraft = async (id: number) => {
     setBusyId(id);
+    setError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/support/${id}/draft`, { method: 'POST' });
-      const json = await res.json();
-      if (res.ok) {
-        await load();
-        setSelected(json.ticket);
-      }
+      const { data: json } = await apiJsonRequest<{ ticket: SupportTicket }>(
+        `/api/companies/${company.id}/support/${id}/draft`,
+        { method: 'POST' },
+      );
+      await load();
+      setSelected(json.ticket);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to draft support reply.');
     } finally {
       setBusyId(null);
     }
   };
 
   const handleStatus = async (id: number, status: SupportTicket['status']) => {
-    await authFetch(`/api/companies/${company.id}/support/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status }),
-    });
-    await load();
-    setSelected(null);
+    setError(null);
+    try {
+      await apiJsonRequest(`/api/companies/${company.id}/support/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      await load();
+      setSelected(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update ticket status.');
+    }
   };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch(`/api/companies/${company.id}/support`, {
-      method: 'POST',
-      body: JSON.stringify({ customerName, customerEmail, subject, description, priority }),
-    });
-    if (res.ok) {
+    if (fsCompanyId) {
+      setError('Support ticket persistence requires the Express backend in this version.');
+      return;
+    }
+    setError(null);
+    try {
+      await apiJsonRequest(`/api/companies/${company.id}/support`, {
+        method: 'POST',
+        body: JSON.stringify({ customerName, customerEmail, subject, description, priority }),
+      });
       setCreateOpen(false);
       setCustomerName('');
       setCustomerEmail('');
       setSubject('');
       setDescription('');
       await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to create support ticket.');
     }
   };
 
@@ -91,6 +121,12 @@ export function SupportView({ company }: { company: Company }) {
           </PrimaryButton>
         }
       />
+
+      {error && (
+        <div className="p-3 rounded-md border border-rose-500/30 bg-rose-500/10 text-sm text-rose-700 dark:text-rose-300">
+          {error}
+        </div>
+      )}
 
       <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#101624] overflow-hidden">
         <table className="w-full text-left border-collapse text-sm">

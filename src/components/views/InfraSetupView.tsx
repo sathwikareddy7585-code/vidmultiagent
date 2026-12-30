@@ -19,7 +19,7 @@ import {
   Bot,
   HardDrive,
 } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
 import type { Company, InfrastructureReport, InfraCheckItem, ServiceHealthState } from '../../types.ts';
 import { FirebaseReadinessPanel } from '../firebase/FirebaseReadinessPanel.tsx';
 import { PageHeader, PrimaryButton, SecondaryButton, inputClassName } from '../ui.tsx';
@@ -94,15 +94,17 @@ export function InfraSetupView({ activeCompany }: { activeCompany?: Company | nu
     setLoading(true);
     setError(null);
     try {
-      const res = await authFetch('/api/infra/status');
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to inspect local infrastructure');
-      const r = json as InfrastructureReport;
+      const { data: r } = await apiJsonRequest<InfrastructureReport>('/api/infra/status');
       setReport(r);
       if (r.hardware?.activeProfile?.recommendedModels?.[0]) {
         setPullModelInput(r.hardware.activeProfile.recommendedModels[0]);
       }
     } catch (err) {
+      if (shouldFallbackToFirestoreClient(err)) {
+        setNotice('Running in Vercel Serverless + Cloud Firestore mode. Local Express/Ollama/Docker diagnostics (/api/infra/*) are only active in local self-hosted dev.');
+        setReport(null);
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
@@ -128,12 +130,10 @@ export function InfraSetupView({ activeCompany }: { activeCompany?: Company | nu
     setNotice(null);
     setError(null);
     try {
-      const res = await authFetch('/api/infra/ai-settings', {
+      await apiJsonRequest('/api/infra/ai-settings', {
         method: 'PUT',
         body: JSON.stringify(patch),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to save settings');
       setNotice('Local AI configuration saved.');
       await loadStatus();
     } catch (err) {
@@ -149,13 +149,11 @@ export function InfraSetupView({ activeCompany }: { activeCompany?: Company | nu
     setError(null);
     setNotice(null);
     try {
-      const res = await authFetch('/api/infra/ollama/pull', {
+      const { data: json } = await apiJsonRequest<{ model?: string }>('/api/infra/ollama/pull', {
         method: 'POST',
         body: JSON.stringify({ model: pullModelInput.trim() }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to download Ollama model');
-      setNotice(`Downloaded ${json.model} cleanly.`);
+      setNotice(`Downloaded ${json.model || pullModelInput.trim()} cleanly.`);
       await loadStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -167,12 +165,14 @@ export function InfraSetupView({ activeCompany }: { activeCompany?: Company | nu
   const runLocalAiTest = async () => {
     setAiTest({ loading: true });
     try {
-      const res = await authFetch('/api/infra/test-ollama', { method: 'POST' });
-      const json = await res.json();
+      const { data: json } = await apiJsonRequest<{ ok?: boolean; message?: string; error?: string; latencyMs?: number }>(
+        '/api/infra/test-ollama',
+        { method: 'POST' },
+      );
       setAiTest({
         loading: false,
         ok: Boolean(json.ok),
-        message: `${json.message || json.error}${json.latencyMs ? ` (${json.latencyMs}ms)` : ''}`,
+        message: `${json.message || json.error || 'Done'}${json.latencyMs ? ` (${json.latencyMs}ms)` : ''}`,
       });
     } catch (err) {
       setAiTest({ loading: false, ok: false, message: err instanceof Error ? err.message : String(err) });
@@ -182,12 +182,14 @@ export function InfraSetupView({ activeCompany }: { activeCompany?: Company | nu
   const runExecTest = async () => {
     setExecTest({ loading: true });
     try {
-      const res = await authFetch('/api/infra/test-execution', { method: 'POST' });
-      const json = await res.json();
+      const { data: json } = await apiJsonRequest<{ ok?: boolean; message?: string; error?: string }>(
+        '/api/infra/test-execution',
+        { method: 'POST' },
+      );
       setExecTest({
         loading: false,
         ok: Boolean(json.ok),
-        message: json.message || json.error,
+        message: json.message || json.error || 'Done',
       });
     } catch (err) {
       setExecTest({ loading: false, ok: false, message: err instanceof Error ? err.message : String(err) });
@@ -197,8 +199,10 @@ export function InfraSetupView({ activeCompany }: { activeCompany?: Company | nu
   const runWorkerPing = async () => {
     setWorkerProbe({ loading: true });
     try {
-      const res = await authFetch('/api/infra/test-worker', { method: 'POST' });
-      const json = await res.json();
+      const { data: json } = await apiJsonRequest<{ reachable?: boolean; statusCode?: number; error?: string }>(
+        '/api/infra/test-worker',
+        { method: 'POST' },
+      );
       setWorkerProbe({
         loading: false,
         ok: Boolean(json.reachable),

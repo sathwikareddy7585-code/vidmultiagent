@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { FileText, Play, Plus, Send } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { collection, getDocs, limit, orderBy, query } from 'firebase/firestore';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { db } from '../../lib/firebase.ts';
+import { createMeeting as fsCreateMeeting, listAgents, stableNumericId, type FsMeeting } from '../../lib/firestore/index.ts';
 import type { Agent, Company, Meeting, MeetingMessage } from '../../types.ts';
 import {
   EmptyState,
@@ -33,34 +36,95 @@ export function MeetingsView({ company, refreshKey }: { company: Company; refres
   const [agendaText, setAgendaText] = useState('');
   const [selectedAgentIds, setSelectedAgentIds] = useState<number[]>([]);
 
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+
   const loadList = async () => {
     setLoading(true);
-    const [mRes, aRes] = await Promise.all([
-      authFetch(`/api/companies/${company.id}/meetings`),
-      authFetch(`/api/companies/${company.id}/agents`),
-    ]);
-    const [mJson, aJson] = await Promise.all([mRes.json(), aRes.json()]);
-    if (mRes.ok) {
-      const list = mJson.meetings ?? [];
+    setError(null);
+    try {
+      if (fsCompanyId) {
+        const [mSnap, fsAgents] = await Promise.all([
+          getDocs(query(collection(db, 'companies', fsCompanyId, 'meetings'), orderBy('createdAt', 'desc'), limit(25))),
+          listAgents(fsCompanyId, 50),
+        ]);
+        const list: Meeting[] = mSnap.docs.map((d) => {
+          const m = d.data() as FsMeeting;
+          return {
+            id: stableNumericId(m.id),
+            companyId: company.id,
+            departmentId: null,
+            title: m.title,
+            meetingType: m.meetingType,
+            topic: m.topic || '',
+            agenda: m.agenda || [],
+            participantAgentIds: [],
+            status: m.status === 'active' || m.status === 'completed' ? m.status : 'scheduled',
+            summary: m.summary || null,
+            minutes: null,
+            actionItems: [],
+            createdAt: new Date().toISOString(),
+          };
+        });
+        setMeetings(list);
+        if (!selectedId && list.length > 0) setSelectedId(list[0].id);
+        setAgents(
+          fsAgents.map((a) => ({
+            id: stableNumericId(a.id),
+            companyId: company.id,
+            departmentId: null,
+            employeeCode: a.employeeCode,
+            name: a.name,
+            designation: a.designation,
+            tier: a.tier,
+            managerAgentId: null,
+            responsibilities: a.responsibilities || '',
+            skills: a.skills || [],
+            systemPrompt: a.systemPrompt || '',
+            status: a.status === 'inactive' || a.status === 'busy' ? a.status : 'active',
+            currentTaskSummary: a.currentTaskSummary || null,
+            performanceHistory: [],
+          })),
+        );
+        return;
+      }
+      const [mRes, aRes] = await Promise.all([
+        apiJsonRequest<{ meetings?: Meeting[] }>(`/api/companies/${company.id}/meetings`),
+        apiJsonRequest<{ agents?: Agent[] }>(`/api/companies/${company.id}/agents`),
+      ]);
+      const list = mRes.data.meetings ?? [];
       setMeetings(list);
       if (!selectedId && list.length > 0) setSelectedId(list[0].id);
+      setAgents(aRes.data.agents ?? []);
+    } catch (err) {
+      if (!shouldFallbackToFirestoreClient(err)) {
+        setError(err instanceof Error ? err.message : 'Unable to load meetings.');
+      }
+    } finally {
+      setLoading(false);
     }
-    if (aRes.ok) setAgents(aJson.agents ?? []);
-    setLoading(false);
   };
 
   const loadRoom = async (meetingId: number) => {
-    const res = await authFetch(`/api/companies/${company.id}/meetings/${meetingId}/messages`);
-    const json = await res.json();
-    if (res.ok) {
+    if (fsCompanyId) {
+      const m = meetings.find((x) => x.id === meetingId) ?? null;
+      setActiveMeeting(m);
+      setMessages([]);
+      return;
+    }
+    try {
+      const { data: json } = await apiJsonRequest<{ meeting: Meeting; messages?: MeetingMessage[] }>(
+        `/api/companies/${company.id}/meetings/${meetingId}/messages`,
+      );
       setActiveMeeting(json.meeting);
       setMessages(json.messages ?? []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load meeting room.');
     }
   };
 
   useEffect(() => {
     void loadList();
-  }, [company.id]);
+  }, [company.id, fsCompanyId]);
 
   useEffect(() => {
     if (selectedId) void loadRoom(selectedId);
@@ -69,18 +133,36 @@ export function MeetingsView({ company, refreshKey }: { company: Company; refres
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    const res = await authFetch(`/api/companies/${company.id}/meetings`, {
-      method: 'POST',
-      body: JSON.stringify({
-        title,
-        meetingType,
-        topic,
-        agenda: agendaText.split('\n').map((s) => s.trim()).filter(Boolean),
-        participantAgentIds: selectedAgentIds,
-      }),
-    });
-    const json = await res.json();
-    if (res.ok) {
+    try {
+      if (fsCompanyId) {
+        const created = await fsCreateMeeting(fsCompanyId, {
+          title,
+          meetingType,
+          topic,
+          agenda: agendaText.split('\n').map((s) => s.trim()).filter(Boolean),
+        });
+        setCreateOpen(false);
+        setTitle('');
+        setTopic('');
+        setAgendaText('');
+        setSelectedAgentIds([]);
+        await loadList();
+        setSelectedId(stableNumericId(created.id));
+        return;
+      }
+      const { data: json } = await apiJsonRequest<{ meeting: Meeting }>(
+        `/api/companies/${company.id}/meetings`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            title,
+            meetingType,
+            topic,
+            agenda: agendaText.split('\n').map((s) => s.trim()).filter(Boolean),
+            participantAgentIds: selectedAgentIds,
+          }),
+        },
+      );
       setCreateOpen(false);
       setTitle('');
       setTopic('');
@@ -88,23 +170,25 @@ export function MeetingsView({ company, refreshKey }: { company: Company; refres
       setSelectedAgentIds([]);
       await loadList();
       setSelectedId(json.meeting.id);
-    } else {
-      setError(json.error || 'Failed to schedule meeting');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to schedule meeting');
     }
   };
 
   const handleRunRound = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!selectedId) return;
+    if (fsCompanyId) {
+      setError('Live multi-agent meeting rounds require the full Express + Gemini backend. Meeting agenda records are persisted in Cloud Firestore.');
+      return;
+    }
     setBusyRound(true);
     setError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/meetings/${selectedId}/run-round`, {
+      await apiJsonRequest(`/api/companies/${company.id}/meetings/${selectedId}/run-round`, {
         method: 'POST',
         body: JSON.stringify({ founderPrompt: founderPrompt.trim() || undefined }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Meeting round failed');
       setFounderPrompt('');
       await loadRoom(selectedId);
       await loadList();
@@ -117,14 +201,16 @@ export function MeetingsView({ company, refreshKey }: { company: Company; refres
 
   const handleSummarize = async () => {
     if (!selectedId) return;
+    if (fsCompanyId) {
+      setError('Meeting summarization requires the full Express + Gemini backend.');
+      return;
+    }
     setBusySummary(true);
     setError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/meetings/${selectedId}/summarize`, {
+      await apiJsonRequest(`/api/companies/${company.id}/meetings/${selectedId}/summarize`, {
         method: 'POST',
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Summarization failed');
       await loadRoom(selectedId);
       await loadList();
     } catch (err) {

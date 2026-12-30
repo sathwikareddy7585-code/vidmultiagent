@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
 import type { Company, FinancialRecord } from '../../types.ts';
 import {
   FieldLabel,
@@ -27,37 +27,59 @@ export function FinanceView({ company }: { company: Company }) {
   const [period, setPeriod] = useState('2027-Q1');
   const [notes, setNotes] = useState('');
 
+  const [error, setError] = useState<string | null>(null);
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+
   const load = async () => {
     setLoading(true);
-    const res = await authFetch(`/api/companies/${company.id}/finance`);
-    const json = await res.json();
-    if (res.ok) setRecords(json.records ?? []);
-    setLoading(false);
+    setError(null);
+    if (fsCompanyId) {
+      setRecords([]);
+      setLoading(false);
+      return;
+    }
+    try {
+      const { data: json } = await apiJsonRequest<{ records?: FinancialRecord[] }>(`/api/companies/${company.id}/finance`);
+      setRecords(json.records ?? []);
+    } catch (err) {
+      if (!shouldFallbackToFirestoreClient(err)) {
+        setError(err instanceof Error ? err.message : 'Unable to load financial records.');
+      }
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
     void load();
-  }, [company.id]);
+  }, [company.id, fsCompanyId]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch(`/api/companies/${company.id}/finance`, {
-      method: 'POST',
-      body: JSON.stringify({
-        recordType,
-        category,
-        title,
-        amount: Number(amount) || 0,
-        dataStatus,
-        period,
-        notes,
-      }),
-    });
-    if (res.ok) {
+    if (fsCompanyId) {
+      setError('Financial record persistence requires the Express backend in this version.');
+      return;
+    }
+    setError(null);
+    try {
+      await apiJsonRequest(`/api/companies/${company.id}/finance`, {
+        method: 'POST',
+        body: JSON.stringify({
+          recordType,
+          category,
+          title,
+          amount: Number(amount) || 0,
+          dataStatus,
+          period,
+          notes,
+        }),
+      });
       setCreateOpen(false);
       setTitle('');
       setNotes('');
       await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to create financial record.');
     }
   };
 
@@ -78,6 +100,12 @@ export function FinanceView({ company }: { company: Company }) {
           </PrimaryButton>
         }
       />
+
+      {error && (
+        <div className="p-3 rounded-md border border-rose-500/30 bg-rose-500/10 text-sm text-rose-700 dark:text-rose-300">
+          {error}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 sm:grid-cols-3 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#101624] overflow-hidden">
         <MetricBlock label="Proposed budgets" value={`$${sumBy('budget').toLocaleString()}`} context="Simulated / pending approval" />

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Mail, Plus } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
 import type { Company, SalesLead } from '../../types.ts';
 import {
   FieldLabel,
@@ -28,35 +28,53 @@ export function SalesCrmView({ company }: { company: Company }) {
   const [email, setEmail] = useState('');
   const [estimatedValue, setEstimatedValue] = useState('25000');
 
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+
   const load = async () => {
     setLoading(true);
-    const res = await authFetch(`/api/companies/${company.id}/sales`);
-    const json = await res.json();
-    if (res.ok) setLeads(json.leads ?? []);
-    setLoading(false);
+    setError(null);
+    if (fsCompanyId) {
+      setLeads([]);
+      setLoading(false);
+      return;
+    }
+    try {
+      const { data: json } = await apiJsonRequest<{ leads?: SalesLead[] }>(`/api/companies/${company.id}/sales`);
+      setLeads(json.leads ?? []);
+    } catch (err) {
+      if (!shouldFallbackToFirestoreClient(err)) {
+        setError(err instanceof Error ? err.message : 'Unable to load sales leads.');
+      }
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
     void load();
-  }, [company.id]);
+  }, [company.id, fsCompanyId]);
 
   const handleStageChange = async (leadId: number, stage: string) => {
-    await authFetch(`/api/companies/${company.id}/sales/${leadId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ stage }),
-    });
-    await load();
+    setError(null);
+    try {
+      await apiJsonRequest(`/api/companies/${company.id}/sales/${leadId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ stage }),
+      });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update lead stage.');
+    }
   };
 
   const handleDraftOutreach = async (leadId: number) => {
     setBusyId(leadId);
     setError(null);
     try {
-      const res = await authFetch(`/api/companies/${company.id}/sales/${leadId}/draft-outreach`, {
-        method: 'POST',
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to draft outreach');
+      const { data: json } = await apiJsonRequest<{ lead: SalesLead }>(
+        `/api/companies/${company.id}/sales/${leadId}/draft-outreach`,
+        { method: 'POST' },
+      );
       await load();
       setSelected(json.lead);
     } catch (err) {
@@ -68,21 +86,28 @@ export function SalesCrmView({ company }: { company: Company }) {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch(`/api/companies/${company.id}/sales`, {
-      method: 'POST',
-      body: JSON.stringify({
-        contactName,
-        organization,
-        email,
-        estimatedValue: Number(estimatedValue) || 0,
-      }),
-    });
-    if (res.ok) {
+    if (fsCompanyId) {
+      setError('Sales CRM persistence requires the Express backend in this version.');
+      return;
+    }
+    setError(null);
+    try {
+      await apiJsonRequest(`/api/companies/${company.id}/sales`, {
+        method: 'POST',
+        body: JSON.stringify({
+          contactName,
+          organization,
+          email,
+          estimatedValue: Number(estimatedValue) || 0,
+        }),
+      });
       setCreateOpen(false);
       setContactName('');
       setOrganization('');
       setEmail('');
       await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to create sales lead.');
     }
   };
 

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Sparkles } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
 import type { Company, MarketingCampaign } from '../../types.ts';
 import {
   FieldLabel,
@@ -24,43 +24,70 @@ export function MarketingView({ company }: { company: Company }) {
   const [objective, setObjective] = useState('');
   const [budget, setBudget] = useState('10000');
 
+  const [error, setError] = useState<string | null>(null);
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+
   const load = async () => {
     setLoading(true);
-    const res = await authFetch(`/api/companies/${company.id}/marketing`);
-    const json = await res.json();
-    if (res.ok) setCampaigns(json.campaigns ?? []);
-    setLoading(false);
+    setError(null);
+    if (fsCompanyId) {
+      setCampaigns([]);
+      setLoading(false);
+      return;
+    }
+    try {
+      const { data: json } = await apiJsonRequest<{ campaigns?: MarketingCampaign[] }>(
+        `/api/companies/${company.id}/marketing`,
+      );
+      setCampaigns(json.campaigns ?? []);
+    } catch (err) {
+      if (!shouldFallbackToFirestoreClient(err)) {
+        setError(err instanceof Error ? err.message : 'Unable to load marketing campaigns.');
+      }
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
     void load();
-  }, [company.id]);
+  }, [company.id, fsCompanyId]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch(`/api/companies/${company.id}/marketing`, {
-      method: 'POST',
-      body: JSON.stringify({
-        name,
-        channel,
-        targetAudience,
-        objective,
-        budgetEstimate: Number(budget) || 0,
-      }),
-    });
-    if (res.ok) {
+    if (fsCompanyId) {
+      setError('Marketing campaign persistence requires the Express backend in this version.');
+      return;
+    }
+    setError(null);
+    try {
+      await apiJsonRequest(`/api/companies/${company.id}/marketing`, {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          channel,
+          targetAudience,
+          objective,
+          budgetEstimate: Number(budget) || 0,
+        }),
+      });
       setCreateOpen(false);
       setName('');
       setObjective('');
       await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to create campaign.');
     }
   };
 
   const handleGenerate = async (id: number) => {
     setBusyId(id);
+    setError(null);
     try {
-      await authFetch(`/api/companies/${company.id}/marketing/${id}/generate`, { method: 'POST' });
+      await apiJsonRequest(`/api/companies/${company.id}/marketing/${id}/generate`, { method: 'POST' });
       await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to generate marketing copy.');
     } finally {
       setBusyId(null);
     }
@@ -80,6 +107,12 @@ export function MarketingView({ company }: { company: Company }) {
           </PrimaryButton>
         }
       />
+
+      {error && (
+        <div className="p-3 rounded-md border border-rose-500/30 bg-rose-500/10 text-sm text-rose-700 dark:text-rose-300">
+          {error}
+        </div>
+      )}
 
       <div className="grid md:grid-cols-2 gap-5">
         {campaigns.map((c) => (

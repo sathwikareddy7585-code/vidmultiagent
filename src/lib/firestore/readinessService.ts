@@ -1,4 +1,5 @@
 import { collection, getCountFromServer, query, where } from 'firebase/firestore';
+import { apiJsonRequest } from '../apiClient.ts';
 import { auth, db, firebaseMeta, testConnection } from '../firebase.ts';
 import { listOwnedCompanies } from './companyService.ts';
 import type { FirebaseReadinessCheck, FirebaseReadinessReport } from './types.ts';
@@ -150,12 +151,12 @@ export async function runFirestoreDiagnostics(): Promise<FirebaseReadinessReport
   let aiConfigured: boolean | null = null;
   let runtimeLabel = 'unknown';
   try {
-    const hRes = await fetch('/api/health');
-    if (hRes.ok) {
-      const hJson = (await hRes.json()) as { aiConfigured?: boolean; runtime?: string };
-      aiConfigured = typeof hJson.aiConfigured === 'boolean' ? hJson.aiConfigured : null;
-      runtimeLabel = hJson.runtime || 'express-dev';
-    }
+    const { data: hJson } = await apiJsonRequest<{ aiConfigured?: boolean; runtime?: string }>('/api/health', {
+      requireAuth: false,
+      timeoutMs: 10_000,
+    });
+    aiConfigured = typeof hJson.aiConfigured === 'boolean' ? hJson.aiConfigured : null;
+    runtimeLabel = hJson.runtime || 'express-dev';
   } catch {
     aiConfigured = null;
   }

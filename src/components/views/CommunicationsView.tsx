@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Search } from 'lucide-react';
-import { authFetch } from '../../lib/firebase.ts';
+import { collection, getDocs, limit, orderBy, query as fsQuery } from 'firebase/firestore';
+import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { db } from '../../lib/firebase.ts';
+import { sendMessage as fsSendMessage, stableNumericId, type FsMessage } from '../../lib/firestore/index.ts';
 import type { Communication, Company } from '../../types.ts';
 import {
   FieldLabel,
@@ -24,28 +27,81 @@ export function CommunicationsView({ company, refreshKey }: { company: Company; 
   const [priority, setPriority] = useState('medium');
   const [content, setContent] = useState('');
 
+  const [error, setError] = useState<string | null>(null);
+  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+
   const load = async () => {
     setLoading(true);
-    const res = await authFetch(`/api/companies/${company.id}/communications`);
-    const json = await res.json();
-    if (res.ok) setItems(json.communications ?? []);
-    setLoading(false);
+    setError(null);
+    try {
+      if (fsCompanyId) {
+        const snap = await getDocs(
+          fsQuery(collection(db, 'companies', fsCompanyId, 'messages'), orderBy('createdAt', 'desc'), limit(50)),
+        );
+        setItems(
+          snap.docs.map((d) => {
+            const m = d.data() as FsMessage;
+            return {
+              id: stableNumericId(m.id),
+              companyId: company.id,
+              senderAgentId: null,
+              senderName: m.senderName,
+              receiverLabel: m.receiverLabel,
+              messageType: m.messageType,
+              priority: m.priority,
+              content: m.content,
+              responseStatus: 'completed',
+              hopCount: 1,
+              createdAt: new Date().toISOString(),
+            };
+          }),
+        );
+        return;
+      }
+      const { data: json } = await apiJsonRequest<{ communications?: Communication[] }>(
+        `/api/companies/${company.id}/communications`,
+      );
+      setItems(json.communications ?? []);
+    } catch (err) {
+      if (!shouldFallbackToFirestoreClient(err)) {
+        setError(err instanceof Error ? err.message : 'Unable to load communications.');
+      }
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
     void load();
-  }, [company.id, refreshKey]);
+  }, [company.id, fsCompanyId, refreshKey]);
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch(`/api/companies/${company.id}/communications`, {
-      method: 'POST',
-      body: JSON.stringify({ receiverLabel, messageType, priority, content }),
-    });
-    if (res.ok) {
+    setError(null);
+    try {
+      if (fsCompanyId) {
+        await fsSendMessage(fsCompanyId, {
+          channel: 'executive',
+          senderName: 'Founder',
+          receiverLabel,
+          messageType: messageType === 'escalation' ? 'directive' : 'directive',
+          priority: priority as FsMessage['priority'],
+          content,
+        });
+        setModalOpen(false);
+        setContent('');
+        await load();
+        return;
+      }
+      await apiJsonRequest(`/api/companies/${company.id}/communications`, {
+        method: 'POST',
+        body: JSON.stringify({ receiverLabel, messageType, priority, content }),
+      });
       setModalOpen(false);
       setContent('');
       await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to send message.');
     }
   };
 
@@ -74,6 +130,12 @@ export function CommunicationsView({ company, refreshKey }: { company: Company; 
           </PrimaryButton>
         }
       />
+
+      {error && (
+        <div className="p-3 rounded-md border border-rose-500/30 bg-rose-500/10 text-sm text-rose-700 dark:text-rose-300">
+          {error}
+        </div>
+      )}
 
       <div className="relative max-w-md">
         <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
