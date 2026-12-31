@@ -421,6 +421,89 @@ async function run() {
     return '6 phase4 + 8 chain steps, resume skip & deterministic IDs verified';
   });
 
+  // 7b. Firebase Auth email normalization, validation, preview hostname & error mapping
+  await test('Firebase email normalization, validation, preview hostname & error separation', async () => {
+    const {
+      CANONICAL_PRODUCTION_DOMAIN,
+      isHostnameAuthorized,
+      isVercelPreviewHostname,
+      mapFirebaseAuthError,
+      normalizeEmailInput,
+      validateEmailInput,
+    } = await import('../src/lib/firebaseAuthErrors.js');
+
+    // Whitespace / invisible zero-width / NBSP / uppercase handling
+    assert.equal(normalizeEmailInput('  \u200BFounder@Company.COM\u00A0\uFEFF  '), 'founder@company.com');
+    assert.equal(normalizeEmailInput(undefined), '');
+
+    assert.deepEqual(validateEmailInput('   '), {
+      normalized: '',
+      valid: false,
+      errorCode: 'auth/missing-email',
+    });
+    assert.deepEqual(validateEmailInput(undefined), {
+      normalized: '',
+      valid: false,
+      errorCode: 'auth/missing-email',
+    });
+    assert.equal(validateEmailInput('not-an-email').errorCode, 'auth/invalid-email');
+    assert.equal(validateEmailInput('bad email@company.com').errorCode, 'auth/invalid-email');
+    assert.equal(validateEmailInput('a..b@company.com').errorCode, 'auth/invalid-email');
+    assert.equal(validateEmailInput('user@domain.c').errorCode, 'auth/invalid-email');
+    assert.deepEqual(validateEmailInput('  \u200BSathwikaReddy7585@Gmail.com  '), {
+      normalized: 'sathwikareddy7585@gmail.com',
+      valid: true,
+      errorCode: null,
+    });
+
+    // Canonical production vs Vercel preview detection
+    assert.equal(CANONICAL_PRODUCTION_DOMAIN, 'vidmultiagent.vercel.app');
+    assert.equal(isVercelPreviewHostname('vidmultiagent.vercel.app'), false);
+    assert.equal(isVercelPreviewHostname('vidmultiagent-bekhq13n9-sathwika14.vercel.app'), true);
+    assert.equal(isVercelPreviewHostname('ais-dev-7kya42c6uvcu63njx4it7g-160297822369.asia-northeast1.run.app'), false);
+
+    // Authorized domain check (strict exact match)
+    const liveList = ['reflected-spider-73zd3.firebaseapp.com', 'vidmultiagent.vercel.app'];
+    assert.equal(isHostnameAuthorized('vidmultiagent.vercel.app', liveList), true);
+    assert.equal(isHostnameAuthorized('vidmultiagent-bekhq13n9-sathwika14.vercel.app', liveList), false);
+
+    // All 7 explicitly required error codes handled individually & cleanly separated
+    const nonDomainCodes = [
+      'auth/invalid-email',
+      'auth/invalid-credential',
+      'auth/popup-blocked',
+      'auth/popup-closed-by-user',
+      'auth/network-request-failed',
+      'auth/email-already-in-use',
+    ];
+    for (const code of nonDomainCodes) {
+      const mapped = mapFirebaseAuthError({ code }, 'reflected-spider-73zd3', 'vidmultiagent-bekhq13n9-sathwika14.vercel.app');
+      assert.equal(mapped.code, code);
+      assert.equal(mapped.isUnauthorizedDomain, false, `${code} must NOT be flagged as unauthorized domain`);
+      assert.equal(
+        mapped.message.toLowerCase().includes('authorized domains'),
+        false,
+        `${code} message must NOT show domain authorization instructions`,
+      );
+      assert.equal(
+        (mapped.action ?? '').toLowerCase().includes('authorized domains'),
+        false,
+        `${code} action must NOT show domain authorization instructions`,
+      );
+    }
+
+    const previewDomainErr = mapFirebaseAuthError(
+      { code: 'auth/unauthorized-domain' },
+      'reflected-spider-73zd3',
+      'vidmultiagent-bekhq13n9-sathwika14.vercel.app',
+    );
+    assert.equal(previewDomainErr.isUnauthorizedDomain, true);
+    assert.ok(previewDomainErr.message.includes('vidmultiagent-bekhq13n9-sathwika14.vercel.app'));
+    assert.ok(previewDomainErr.message.includes('vidmultiagent.vercel.app'));
+
+    return 'email normalization/validation, preview detection, and all 7 auth error codes verified';
+  });
+
   // 8. Live Gemini structured output test (only if GEMINI_API_KEY is present in env)
   const geminiKey = process.env['GEMINI_API_KEY']?.trim();
   if (!geminiKey) {

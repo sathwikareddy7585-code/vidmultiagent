@@ -25,8 +25,13 @@ import {
   type EmailPasswordProviderStatus,
 } from '../lib/firebase.ts';
 import {
+  CANONICAL_PRODUCTION_DOMAIN,
+  CANONICAL_PRODUCTION_URL,
   getCurrentHostname,
+  isVercelPreviewHostname,
   mapFirebaseAuthError,
+  normalizeEmailInput,
+  validateEmailInput,
   type FirebaseAuthErrorDetails,
 } from '../lib/firebaseAuthErrors.ts';
 
@@ -99,11 +104,7 @@ export function AuthLanding() {
     try {
       const result = await checkAuthorizedDomain();
       setDomainCheck(result);
-      if (result.authorized === false && result.hostname) {
-        setErrorDetails(
-          mapFirebaseAuthError({ code: 'auth/unauthorized-domain' }, firebaseMeta.projectId, result.hostname),
-        );
-      } else if (result.authorized === true) {
+      if (result.authorized === true) {
         setErrorDetails((prev) => (prev?.isUnauthorizedDomain ? null : prev));
       }
     } finally {
@@ -134,11 +135,20 @@ export function AuthLanding() {
 
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmedEmail = email.trim();
+    const emailCheck = validateEmailInput(email);
+    const cleanedEmail = emailCheck.normalized;
+    if (cleanedEmail !== email) {
+      setEmail(cleanedEmail);
+    }
     setErrorDetails(null);
     setNotice(null);
-    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      setErrorDetails(mapFirebaseAuthError({ code: 'auth/invalid-email' }, firebaseMeta.projectId));
+    if (!emailCheck.valid) {
+      setErrorDetails(
+        mapFirebaseAuthError(
+          { code: emailCheck.errorCode ?? 'auth/invalid-email' },
+          firebaseMeta.projectId,
+        ),
+      );
       return;
     }
     if (mode !== 'reset' && !password) {
@@ -169,16 +179,18 @@ export function AuthLanding() {
     setLoading(true);
     try {
       if (mode === 'email_signin') {
-        await signInWithEmail(trimmedEmail, password);
+        await signInWithEmail(cleanedEmail, password);
       } else if (mode === 'register') {
-        await registerWithEmail(trimmedEmail, password, displayName);
+        const result = await registerWithEmail(cleanedEmail, password, displayName);
         setNotice(
-          `Account created. A verification email was sent to ${trimmedEmail}. Please verify your email address so Firestore saves are enabled.`,
+          result.verificationEmailSent
+            ? `Account created. A verification email was sent to ${cleanedEmail}. Please verify your email address so Firestore saves are enabled.`
+            : `Account created for ${cleanedEmail}, but we could not send the verification email automatically (${result.verificationWarning ?? 'unknown error'}). Use the resend button after signing in.`,
         );
       } else if (mode === 'reset') {
-        await sendPasswordReset(trimmedEmail);
+        await sendPasswordReset(cleanedEmail);
         setNotice(
-          `Password reset email requested for ${trimmedEmail}. If an account exists, check your inbox and spam folder.`,
+          `Password reset email requested for ${cleanedEmail}. If an account exists, check your inbox and spam folder.`,
         );
       }
     } catch (err) {
@@ -205,7 +217,12 @@ export function AuthLanding() {
   };
 
   const activeHost = errorDetails?.currentHostname || domainCheck?.hostname || getCurrentHostname();
-  const showDomainCard = errorDetails?.isUnauthorizedDomain || domainCheck?.authorized === false;
+  const isPreviewHost = domainCheck?.isVercelPreview ?? isVercelPreviewHostname(activeHost);
+  const showDomainCard =
+    Boolean(errorDetails?.isUnauthorizedDomain) ||
+    (domainCheck?.authorized === false &&
+      errorDetails?.code !== 'auth/invalid-email' &&
+      errorDetails?.code !== 'auth/missing-email');
   const signInMethodUrl = `https://console.firebase.google.com/project/${encodeURIComponent(firebaseMeta.projectId)}/authentication/providers`;
 
   return (
@@ -296,11 +313,18 @@ export function AuthLanding() {
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
                 <div>
                   <div className="font-semibold text-sm">
-                    {errorDetails?.title || 'This domain is not authorized for sign-in'}
+                    {errorDetails?.isUnauthorizedDomain
+                      ? errorDetails.title
+                      : isPreviewHost
+                        ? 'Vercel preview hostname not authorized'
+                        : 'This domain is not authorized for sign-in'}
                   </div>
                   <p className="mt-1 text-amber-800 dark:text-amber-200/90 leading-relaxed">
-                    {errorDetails?.message ||
-                      `Firebase Authentication cannot complete sign-in from "${activeHost}" because this hostname is not in the Authorized domains list for project "${firebaseMeta.projectId}".`}
+                    {errorDetails?.isUnauthorizedDomain
+                      ? errorDetails.message
+                      : isPreviewHost
+                        ? `Preview deployment "${activeHost}" is not yet in the Authorized domains list for project "${firebaseMeta.projectId}". Your canonical production domain "${CANONICAL_PRODUCTION_DOMAIN}" is already authorized.`
+                        : `Firebase Authentication cannot complete sign-in from "${activeHost}" because this hostname is not in the Authorized domains list for project "${firebaseMeta.projectId}".`}
                   </p>
                 </div>
               </div>
@@ -312,6 +336,17 @@ export function AuthLanding() {
                     {activeHost || 'unavailable'}
                   </span>
                 </div>
+                {isPreviewHost && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500 dark:text-slate-400">Canonical production:</span>
+                    <a
+                      href={CANONICAL_PRODUCTION_URL}
+                      className="font-mono font-medium text-indigo-600 dark:text-indigo-400 hover:underline break-all text-right"
+                    >
+                      {CANONICAL_PRODUCTION_DOMAIN}
+                    </a>
+                  </div>
+                )}
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-500 dark:text-slate-400">Firebase project:</span>
                   <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
@@ -327,9 +362,20 @@ export function AuthLanding() {
               </div>
 
               <ol className="list-decimal pl-4 space-y-1 text-amber-900 dark:text-amber-200/90 text-[11px] leading-relaxed">
-                <li>Open Firebase Console → Authentication → Settings → Authorized domains.</li>
+                {isPreviewHost && (
+                  <li>
+                    Use the authorized production site at{' '}
+                    <a href={CANONICAL_PRODUCTION_URL} className="font-medium underline underline-offset-2">
+                      {CANONICAL_PRODUCTION_URL}
+                    </a>{' '}
+                    for immediate sign-in.
+                  </li>
+                )}
+                <li>
+                  To authorize this exact {isPreviewHost ? 'preview ' : ''}hostname, open Firebase Console → Authentication → Settings → Authorized domains.
+                </li>
                 <li>Click <strong>Add domain</strong> and paste <span className="font-mono font-medium">{activeHost}</span>.</li>
-                <li>Save changes, then click <strong>Retry authentication</strong> below.</li>
+                <li>Save changes, then click <strong>Re-check domain</strong> below.</li>
               </ol>
 
               {domainCheck && domainCheck.authorizedDomains.length > 0 && (
@@ -488,11 +534,25 @@ export function AuthLanding() {
                 </label>
                 <input
                   id="auth-email"
+                  name="email"
                   type="email"
+                  inputMode="email"
                   required
                   autoComplete="email"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   value={email}
-                  onChange={(e) => setEmail(e.target.value)}
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    if (
+                      errorDetails?.code === 'auth/invalid-email' ||
+                      errorDetails?.code === 'auth/missing-email'
+                    ) {
+                      setErrorDetails(null);
+                    }
+                  }}
+                  onBlur={() => setEmail((prev) => normalizeEmailInput(prev))}
                   placeholder="founder@company.com"
                   className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#101624] px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
                 />

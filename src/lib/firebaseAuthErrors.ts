@@ -17,9 +17,57 @@ export interface FirebaseConfigValidation {
   hasFirestoreDatabaseId: boolean;
 }
 
+export const CANONICAL_PRODUCTION_DOMAIN = 'vidmultiagent.vercel.app';
+export const CANONICAL_PRODUCTION_URL = `https://${CANONICAL_PRODUCTION_DOMAIN}`;
+
 export function getCurrentHostname(): string {
   if (typeof window === 'undefined') return '';
-  return window.location.hostname || '';
+  return (window.location.hostname || '').trim().toLowerCase();
+}
+
+export function isVercelPreviewHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return normalized.endsWith('.vercel.app') && normalized !== CANONICAL_PRODUCTION_DOMAIN;
+}
+
+/**
+ * Strips invisible zero-width characters / BOM and leading/trailing whitespace
+ * (including non-breaking spaces) and lowercases email addresses without mutating
+ * legitimate characters inside the address.
+ */
+export function normalizeEmailInput(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+export interface EmailValidationResult {
+  normalized: string;
+  valid: boolean;
+  errorCode: 'auth/missing-email' | 'auth/invalid-email' | null;
+}
+
+export function validateEmailInput(raw: unknown): EmailValidationResult {
+  const normalized = normalizeEmailInput(raw);
+  if (!normalized) {
+    return { normalized, valid: false, errorCode: 'auth/missing-email' };
+  }
+  if (/\s/.test(normalized) || normalized.includes('..')) {
+    return { normalized, valid: false, errorCode: 'auth/invalid-email' };
+  }
+  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+  const valid = emailPattern.test(normalized);
+  if (!valid) {
+    return { normalized, valid: false, errorCode: 'auth/invalid-email' };
+  }
+  const [local, domain] = normalized.split('@');
+  if (!local || !domain || domain.startsWith('.') || domain.endsWith('.') || local.startsWith('.') || local.endsWith('.')) {
+    return { normalized, valid: false, errorCode: 'auth/invalid-email' };
+  }
+  return { normalized, valid: true, errorCode: null };
 }
 
 export function getFirebaseAuthConsoleUrl(projectId: string): string {
@@ -70,8 +118,23 @@ export function extractFirebaseAuthCode(error: unknown): string {
   if (upper.includes('INVALID_LOGIN_CREDENTIALS') || upper.includes('INVALID_PASSWORD')) {
     return 'auth/invalid-credential';
   }
+  if (upper.includes('EMAIL_EXISTS')) {
+    return 'auth/email-already-in-use';
+  }
+  if (upper.includes('MISSING_EMAIL')) {
+    return 'auth/missing-email';
+  }
   if (upper.includes('INVALID_EMAIL')) {
     return 'auth/invalid-email';
+  }
+  if (upper.includes('USER_DISABLED')) {
+    return 'auth/user-disabled';
+  }
+  if (upper.includes('TOO_MANY_ATTEMPTS_TRY_LATER')) {
+    return 'auth/too-many-requests';
+  }
+  if (upper.includes('UNAUTHORIZED_DOMAIN')) {
+    return 'auth/unauthorized-domain';
   }
   return 'unknown';
 }
@@ -86,19 +149,26 @@ export function mapFirebaseAuthError(
   const consoleUrl = getFirebaseAuthConsoleUrl(projectId);
 
   switch (code) {
-    case 'auth/unauthorized-domain':
+    case 'auth/unauthorized-domain': {
+      const isPreview = isVercelPreviewHostname(currentHostname);
       return {
         code,
-        title: 'This domain is not authorized for sign-in',
-        message: `Firebase Authentication rejected sign-in from "${currentHostname || 'this hostname'}" because it is not listed under Authorized domains for project "${projectId}".`,
-        action:
-          'Add this exact hostname in Firebase Console → Authentication → Settings → Authorized domains, save changes, and retry sign-in.',
+        title: isPreview
+          ? 'Vercel preview hostname not authorized'
+          : 'This domain is not authorized for sign-in',
+        message: isPreview
+          ? `Firebase Authentication rejected sign-in from preview deployment "${currentHostname}" because it is not listed under Authorized domains for project "${projectId}". Production domain "${CANONICAL_PRODUCTION_DOMAIN}" is the canonical authorized origin.`
+          : `Firebase Authentication rejected sign-in from "${currentHostname || 'this hostname'}" because it is not listed under Authorized domains for project "${projectId}".`,
+        action: isPreview
+          ? `Either open the canonical production app at ${CANONICAL_PRODUCTION_URL}, or manually add "${currentHostname}" in Firebase Console → Authentication → Settings → Authorized domains.`
+          : 'Add this exact hostname in Firebase Console → Authentication → Settings → Authorized domains, save changes, and retry sign-in.',
         isUnauthorizedDomain: true,
         isRetryable: true,
         currentHostname,
         projectId,
         consoleUrl,
       };
+    }
     case 'auth/popup-blocked':
       return {
         code,

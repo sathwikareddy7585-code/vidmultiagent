@@ -18,9 +18,13 @@ import {
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
+  CANONICAL_PRODUCTION_DOMAIN,
+  CANONICAL_PRODUCTION_URL,
   getCurrentHostname,
   getFirebaseAuthConsoleUrl,
   isHostnameAuthorized,
+  isVercelPreviewHostname,
+  validateEmailInput,
   validateFirebaseConfigShape,
 } from './firebaseAuthErrors.ts';
 import { isJsonContentType, safeParseJsonResponse } from './apiClient.ts';
@@ -61,6 +65,8 @@ export const firebaseMeta = {
   firestoreDatabaseId: resolvedFirebaseConfig.firestoreDatabaseId,
   storageBucket: resolvedFirebaseConfig.storageBucket,
   authConsoleUrl: getFirebaseAuthConsoleUrl(resolvedFirebaseConfig.projectId),
+  canonicalProductionDomain: CANONICAL_PRODUCTION_DOMAIN,
+  canonicalProductionUrl: CANONICAL_PRODUCTION_URL,
 };
 
 // Persist authenticated sessions across page reloads when browser storage is permitted
@@ -81,30 +87,94 @@ export const signInWithGoogle = async (): Promise<UserCredential> => {
   return pendingSignIn;
 };
 
+function createTypedAuthError(code: string, message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = code;
+  return err;
+}
+
+function getActionContinueUrl(): string {
+  if (typeof window === 'undefined') return CANONICAL_PRODUCTION_URL;
+  const host = getCurrentHostname();
+  if (isVercelPreviewHostname(host)) {
+    return CANONICAL_PRODUCTION_URL;
+  }
+  return window.location.origin || CANONICAL_PRODUCTION_URL;
+}
+
 export const signInWithEmail = async (email: string, password: string): Promise<UserCredential> => {
   await persistenceReady;
-  return signInWithEmailAndPassword(auth, email.trim(), password);
+  const check = validateEmailInput(email);
+  if (!check.valid) {
+    throw createTypedAuthError(
+      check.errorCode ?? 'auth/invalid-email',
+      check.errorCode === 'auth/missing-email'
+        ? 'Email address is required.'
+        : 'Please enter a valid email address format.',
+    );
+  }
+  if (!password) {
+    throw createTypedAuthError('auth/missing-password', 'Password is required.');
+  }
+  return signInWithEmailAndPassword(auth, check.normalized, password);
 };
+
+export interface RegisterWithEmailResult {
+  credential: UserCredential;
+  verificationEmailSent: boolean;
+  verificationWarning?: string;
+}
 
 export const registerWithEmail = async (
   email: string,
   password: string,
   displayName: string,
-): Promise<UserCredential> => {
+): Promise<RegisterWithEmailResult> => {
   await persistenceReady;
-  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  const check = validateEmailInput(email);
+  if (!check.valid) {
+    throw createTypedAuthError(
+      check.errorCode ?? 'auth/invalid-email',
+      check.errorCode === 'auth/missing-email'
+        ? 'Email address is required.'
+        : 'Please enter a valid email address format.',
+    );
+  }
+  if (!password) {
+    throw createTypedAuthError('auth/missing-password', 'Password is required.');
+  }
+  const cred = await createUserWithEmailAndPassword(auth, check.normalized, password);
   if (displayName.trim()) {
     await updateProfile(cred.user, { displayName: displayName.trim().slice(0, 120) });
   }
-  await sendEmailVerification(cred.user);
-  return cred;
+  let verificationEmailSent = false;
+  let verificationWarning: string | undefined;
+  try {
+    await sendEmailVerification(cred.user, { url: getActionContinueUrl() });
+    verificationEmailSent = true;
+  } catch (err) {
+    verificationWarning =
+      err instanceof Error ? err.message : 'Unable to send verification email automatically.';
+  }
+  return { credential: cred, verificationEmailSent, verificationWarning };
 };
 
-export const sendPasswordReset = (email: string) => sendPasswordResetEmail(auth, email.trim());
+export const sendPasswordReset = async (email: string): Promise<void> => {
+  const check = validateEmailInput(email);
+  if (!check.valid) {
+    throw createTypedAuthError(
+      check.errorCode ?? 'auth/invalid-email',
+      check.errorCode === 'auth/missing-email'
+        ? 'Email address is required.'
+        : 'Please enter a valid email address format.',
+    );
+  }
+  return sendPasswordResetEmail(auth, check.normalized, { url: getActionContinueUrl() });
+};
 
 export const sendVerification = () => {
   if (!auth.currentUser) throw new Error('Please sign in first.');
-  return sendEmailVerification(auth.currentUser);
+  return sendEmailVerification(auth.currentUser, { url: getActionContinueUrl() });
 };
 
 export const reauthenticateWithGoogle = () => {
@@ -121,6 +191,9 @@ export interface DomainAuthorizationCheck {
   authDomain: string;
   authorized: boolean | null;
   authorizedDomains: string[];
+  isVercelPreview: boolean;
+  canonicalProductionDomain: string;
+  canonicalProductionUrl: string;
   consoleUrl: string;
   error?: string;
 }
@@ -129,6 +202,7 @@ export async function checkAuthorizedDomain(): Promise<DomainAuthorizationCheck>
   const hostname = getCurrentHostname();
   const checkedAt = new Date().toISOString();
   const consoleUrl = getFirebaseAuthConsoleUrl(resolvedFirebaseConfig.projectId);
+  const isVercelPreview = isVercelPreviewHostname(hostname);
 
   if (!firebaseConfigValidation.valid) {
     return {
@@ -138,6 +212,9 @@ export async function checkAuthorizedDomain(): Promise<DomainAuthorizationCheck>
       authDomain: resolvedFirebaseConfig.authDomain,
       authorized: false,
       authorizedDomains: [],
+      isVercelPreview,
+      canonicalProductionDomain: CANONICAL_PRODUCTION_DOMAIN,
+      canonicalProductionUrl: CANONICAL_PRODUCTION_URL,
       consoleUrl,
       error: `Missing required Firebase config fields: ${firebaseConfigValidation.missingFields.join(', ')}.`,
     };
@@ -156,6 +233,9 @@ export async function checkAuthorizedDomain(): Promise<DomainAuthorizationCheck>
         authDomain: resolvedFirebaseConfig.authDomain,
         authorized: null,
         authorizedDomains: [],
+        isVercelPreview,
+        canonicalProductionDomain: CANONICAL_PRODUCTION_DOMAIN,
+        canonicalProductionUrl: CANONICAL_PRODUCTION_URL,
         consoleUrl,
         error: `Unable to verify authorized domains (HTTP ${res.status}).`,
       };
@@ -172,6 +252,9 @@ export async function checkAuthorizedDomain(): Promise<DomainAuthorizationCheck>
       authDomain: resolvedFirebaseConfig.authDomain,
       authorized,
       authorizedDomains,
+      isVercelPreview,
+      canonicalProductionDomain: CANONICAL_PRODUCTION_DOMAIN,
+      canonicalProductionUrl: CANONICAL_PRODUCTION_URL,
       consoleUrl,
     };
   } catch (err) {
@@ -182,6 +265,9 @@ export async function checkAuthorizedDomain(): Promise<DomainAuthorizationCheck>
       authDomain: resolvedFirebaseConfig.authDomain,
       authorized: null,
       authorizedDomains: [],
+      isVercelPreview,
+      canonicalProductionDomain: CANONICAL_PRODUCTION_DOMAIN,
+      canonicalProductionUrl: CANONICAL_PRODUCTION_URL,
       consoleUrl,
       error: err instanceof Error ? err.message : 'Network error checking domain authorization.',
     };
