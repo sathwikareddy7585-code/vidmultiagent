@@ -23,6 +23,7 @@ import {
   isHostnameAuthorized,
   validateFirebaseConfigShape,
 } from './firebaseAuthErrors.ts';
+import { isJsonContentType, safeParseJsonResponse } from './apiClient.ts';
 
 const rawEnv = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : ({} as ImportMetaEnv);
 
@@ -159,7 +160,9 @@ export async function checkAuthorizedDomain(): Promise<DomainAuthorizationCheck>
         error: `Unable to verify authorized domains (HTTP ${res.status}).`,
       };
     }
-    const data = (await res.json().catch(() => ({}))) as { authorizedDomains?: string[] };
+    const data = isJsonContentType(res)
+      ? await safeParseJsonResponse<{ authorizedDomains?: string[] }>(res, 'identitytoolkit:getProjectConfig')
+      : {};
     const authorizedDomains = Array.isArray(data.authorizedDomains) ? data.authorizedDomains : [];
     const authorized = hostname ? isHostnameAuthorized(hostname, authorizedDomains) : null;
     return {
@@ -219,7 +222,9 @@ export async function checkEmailPasswordProviderStatus(): Promise<EmailPasswordP
         }),
       },
     );
-    const data = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
+    const data = isJsonContentType(res)
+      ? await safeParseJsonResponse<{ error?: { message?: string } }>(res, 'identitytoolkit:signInWithPassword')
+      : {};
     const errMsg = String(data?.error?.message || '').toUpperCase();
     if (errMsg.includes('PASSWORD_LOGIN_DISABLED') || errMsg.includes('OPERATION_NOT_ALLOWED')) {
       return {

@@ -13,21 +13,30 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useRef } from 'react';
-import { apiJsonRequest, isJsonContentType, safeParseJsonResponse, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import {
+  apiJsonRequest,
+  apiJsonRequestWithRetry,
+  isJsonContentType,
+  safeParseJsonResponse,
+  shouldFallbackToFirestoreClient,
+} from '../../lib/apiClient.ts';
 import { triggerZipDownload, type BrowserZipEntry } from '../../lib/browserZip.ts';
 import { auth, getAuthToken } from '../../lib/firebase.ts';
 import {
   appendAuditLog,
   appendExecutionLog,
   appendTestResult,
+  createIdempotentWorkflow,
   createOrSyncCompanyOrganization,
   createProject as fsCreateProject,
-  createTask as fsCreateTask,
   recordDecision as fsRecordDecision,
   recordUsage as fsRecordUsage,
   requestApproval as fsRequestApproval,
   saveArtifact as fsSaveArtifact,
   sendMessage as fsSendMessage,
+  updateWorkflowCheckpoint,
+  upsertIdempotentTask,
+  upsertWorkflowStep,
 } from '../../lib/firestore/index.ts';
 import type { Company } from '../../types.ts';
 import { FieldLabel, PrimaryButton, SecondaryButton, inputClassName } from '../ui.tsx';
@@ -141,6 +150,14 @@ export function Phase4CommandCenter({
   const [firestoreMode, setFirestoreMode] = useState(Boolean(fsCompanyId));
   const [generatedFiles, setGeneratedFiles] = useState<BrowserZipEntry[]>([]);
   const controlRef = useRef<'run' | 'pause' | 'cancel'>('run');
+  const [resumeState, setResumeState] = useState<{
+    projectId: string;
+    projectName: string;
+    workflowId: string;
+    completedKeys: string[];
+    priorContext: string;
+    files: BrowserZipEntry[];
+  } | null>(null);
 
   const loadCapsFromServerless = async () => {
     try {
@@ -152,7 +169,7 @@ export function Phase4CommandCenter({
         limitations?: string[];
       }>('/api/capabilities', { timeoutMs: 12_000 });
       setCaps({
-        modelName: data.aiModel || 'gemini-2.5-flash',
+        modelName: data.aiModel || 'unknown',
         firebaseProjectId: data.firebaseProjectId || '',
         firestoreDatabaseId: data.firestoreDatabaseId || '',
         capabilities: (data.capabilities ?? []).map((c) => ({
@@ -276,7 +293,7 @@ export function Phase4CommandCenter({
     }
   };
 
-  const runServerlessFirestorePipeline = async () => {
+  const runServerlessFirestorePipeline = async (resume?: NonNullable<typeof resumeState>) => {
     const targetFsId = fsCompanyId || `co_pg_${company.id}`;
     if (!auth.currentUser) {
       throw new Error('Please sign in with Google before starting a build.');
@@ -295,13 +312,24 @@ export function Phase4CommandCenter({
     ];
 
     controlRef.current = 'run';
-    setGeneratedFiles([]);
+    const files: BrowserZipEntry[] = resume ? [...resume.files] : [];
+    const completedSet = new Set<string>(resume?.completedKeys ?? []);
+    let priorContext = resume?.priorContext ?? '';
 
-    const prj = await fsCreateProject(targetFsId, {
-      name: projectName.trim(),
-      description: instruction.trim(),
-      techStack,
-      priority: 'high',
+    const prj = resume
+      ? { id: resume.projectId, name: resume.projectName }
+      : await fsCreateProject(targetFsId, {
+          name: projectName.trim(),
+          description: instruction.trim(),
+          techStack,
+          priority: 'high',
+        });
+
+    const workflowId = resume?.workflowId || `wf_p4_${Date.now()}`;
+    await createIdempotentWorkflow(targetFsId, prj.id, {
+      id: workflowId,
+      name: `Build: ${prj.name.slice(0, 80)}`,
+      currentStage: steps.find((s) => !completedSet.has(s.key))?.key || 'ceo_plan',
     });
 
     const runState: Phase4Run = {
@@ -309,7 +337,7 @@ export function Phase4CommandCenter({
       projectName: prj.name,
       status: 'running',
       currentAgent: steps[0].agent,
-      modelCallsUsed: 0,
+      modelCallsUsed: completedSet.size,
       limits: { maxModelCalls: 6 },
       tasks: steps.map((s, idx) => ({
         taskId: s.key,
@@ -318,167 +346,260 @@ export function Phase4CommandCenter({
         agentName: s.agent,
         reportingManager: s.manager,
         dependsOn: idx === 0 ? [] : [steps[idx - 1].key],
-        state: 'pending',
-        deliverableSummary: '',
-        evidence: '',
-        attemptCount: 0,
+        state: completedSet.has(s.key) ? 'completed' : 'pending',
+        deliverableSummary: completedSet.has(s.key) ? 'Restored from saved Firestore checkpoint.' : '',
+        evidence: completedSet.has(s.key) ? 'checkpointed' : '',
+        attemptCount: completedSet.has(s.key) ? 1 : 0,
       })),
       actions: [],
       decisions: [],
       validationSummary: { passedChecks: 0, failedChecks: 0, securityStatus: 'pending', securityFindings: 0, errors: [] },
       errorMessage: null,
     };
+    setGeneratedFiles([...files]);
     setActiveRun({ ...runState });
 
-    const files: BrowserZipEntry[] = [];
-    let priorContext = '';
     for (let i = 0; i < steps.length; i += 1) {
+      const step = steps[i];
+      if (completedSet.has(step.key)) continue;
+
       if (controlRef.current !== 'run') {
         runState.status = controlRef.current === 'pause' ? 'paused' : 'cancelled';
+        await updateWorkflowCheckpoint(targetFsId, prj.id, workflowId, {
+          status: runState.status === 'paused' ? 'paused' : 'cancelled',
+          currentStage: step.key,
+          checkpoint: JSON.stringify({ completedKeys: Array.from(completedSet) }),
+        });
+        setResumeState(
+          runState.status === 'paused'
+            ? {
+                projectId: prj.id,
+                projectName: prj.name,
+                workflowId,
+                completedKeys: Array.from(completedSet),
+                priorContext,
+                files: [...files],
+              }
+            : null,
+        );
         setActiveRun({ ...runState, tasks: [...runState.tasks], actions: [...runState.actions] });
         setNotice(`Pipeline ${runState.status} after ${runState.modelCallsUsed} step(s). Completed artifacts remain saved in Cloud Firestore.`);
         return;
       }
-      const step = steps[i];
+
       runState.currentAgent = step.agent;
-      runState.tasks[i] = { ...runState.tasks[i], state: 'running', attemptCount: 1 };
+      runState.tasks[i] = { ...runState.tasks[i], state: 'running', attemptCount: runState.tasks[i].attemptCount + 1 };
       setActiveRun({ ...runState, tasks: [...runState.tasks], actions: [...runState.actions] });
 
-      const stepRes = await apiJsonRequest<{
-        ok: boolean;
-        actor: string;
-        model: string;
-        durationMs: number;
-        output: Record<string, unknown>;
-      }>('/api/ai/step', {
-        method: 'POST',
-        timeoutMs: 55_000,
-        body: JSON.stringify({
-          stepKey: step.key,
-          projectName: prj.name,
-          instruction: instruction.trim(),
-          priorContext: priorContext.slice(-10_000),
-        }),
+      await updateWorkflowCheckpoint(targetFsId, prj.id, workflowId, {
+        status: 'running',
+        currentStage: step.key,
+        checkpoint: JSON.stringify({ completedKeys: Array.from(completedSet) }),
+      });
+      await upsertWorkflowStep(targetFsId, prj.id, workflowId, {
+        stepKey: step.key,
+        assignedAgent: step.agent,
+        status: 'running',
+        attemptCount: runState.tasks[i].attemptCount,
       });
 
-      const out = stepRes.data.output || {};
-      const summary = typeof out.summary === 'string' ? out.summary : 'Completed step.';
-      runState.modelCallsUsed += 1;
-      runState.tasks[i] = {
-        ...runState.tasks[i],
-        state: 'completed',
-        deliverableSummary: summary,
-        evidence: `${stepRes.data.durationMs}ms · persisted in Firestore`,
-      };
-      runState.actions.push({
-        actionId: `${step.key}_${Date.now()}`,
-        agentId: step.key,
-        toolName: 'api.ai.step',
-        actionType: 'inference',
-        expectedResult: step.title,
-        status: 'completed',
-        approvalRequired: Boolean(out.needsApproval),
-      });
+      try {
+        const stepRes = await apiJsonRequestWithRetry<{
+          ok: boolean;
+          actor: string;
+          model: string;
+          durationMs: number;
+          output: Record<string, unknown>;
+        }>(
+          '/api/ai/step',
+          {
+            method: 'POST',
+            timeoutMs: 55_000,
+            body: JSON.stringify({
+              stepKey: step.key,
+              projectName: prj.name,
+              companyName: company.name,
+              industry: company.industry,
+              instruction: instruction.trim(),
+              priorContext: priorContext.slice(-10_000),
+              idempotencyKey: `${workflowId}_${step.key}`,
+            }),
+          },
+          { maxRetries: 2, baseDelayMs: 1200 },
+        );
 
-      await fsCreateTask(targetFsId, prj.id, { title: step.title, description: summary, priority: 'high' });
-      await appendExecutionLog(targetFsId, prj.id, {
-        stage: step.key,
-        actorName: step.agent,
-        level: 'info',
-        message: summary,
-        durationMs: stepRes.data.durationMs,
-      });
-      await fsRecordUsage(targetFsId, {
-        category: 'ai_call',
-        model: stepRes.data.model,
-        operation: step.key,
-        status: 'ok',
-      });
-
-      if (typeof out.artifactPath === 'string' && typeof out.artifactContent === 'string') {
-        const cleanPath = out.artifactPath.trim() || `${step.key}.md`;
-        files.push({ path: cleanPath, content: out.artifactContent });
-        await fsSaveArtifact(targetFsId, prj.id, {
-          title: cleanPath,
-          artifactType: cleanPath.endsWith('.md') ? 'document' : 'code',
-          path: cleanPath,
-          content: out.artifactContent,
-          createdByName: step.agent,
+        const out = stepRes.data.output || {};
+        const summary = typeof out.summary === 'string' ? out.summary : 'Completed step.';
+        completedSet.add(step.key);
+        runState.modelCallsUsed += 1;
+        runState.tasks[i] = {
+          ...runState.tasks[i],
+          state: 'completed',
+          deliverableSummary: summary,
+          evidence: `${stepRes.data.durationMs}ms · checkpointed in Firestore`,
+        };
+        runState.actions.push({
+          actionId: `${step.key}_${Date.now()}`,
+          agentId: step.key,
+          toolName: 'api.ai.step',
+          actionType: 'inference',
+          expectedResult: step.title,
+          status: 'completed',
+          approvalRequired: Boolean(out.needsApproval),
         });
-      }
 
-      if (Array.isArray(out.files)) {
-        for (const f of out.files.slice(0, 3)) {
-          if (f && typeof f === 'object' && typeof (f as { path?: unknown }).path === 'string' && typeof (f as { content?: unknown }).content === 'string') {
-            const fp = (f as { path: string }).path;
-            const fc = (f as { content: string }).content;
-            files.push({ path: fp, content: fc });
-            await fsSaveArtifact(targetFsId, prj.id, {
-              title: fp,
-              artifactType: 'code',
-              path: fp,
-              content: fc,
-              createdByName: step.agent,
-            });
+        await upsertIdempotentTask(targetFsId, prj.id, `${workflowId}_${step.key}`, {
+          title: step.title,
+          description: summary,
+          priority: 'high',
+          status: 'completed',
+          resultOutput: summary,
+          attemptCount: runState.tasks[i].attemptCount,
+        });
+        await upsertWorkflowStep(targetFsId, prj.id, workflowId, {
+          stepKey: step.key,
+          assignedAgent: step.agent,
+          status: 'completed',
+          attemptCount: runState.tasks[i].attemptCount,
+          checkpoint: summary.slice(0, 500),
+        });
+        await appendExecutionLog(targetFsId, prj.id, {
+          stage: step.key,
+          actorName: step.agent,
+          level: 'info',
+          message: summary,
+          durationMs: stepRes.data.durationMs,
+        });
+        await fsRecordUsage(targetFsId, {
+          category: 'ai_call',
+          model: stepRes.data.model,
+          operation: step.key,
+          status: 'ok',
+        });
+
+        if (typeof out.artifactPath === 'string' && typeof out.artifactContent === 'string') {
+          const cleanPath = out.artifactPath.trim() || `${step.key}.md`;
+          files.push({ path: cleanPath, content: out.artifactContent });
+          await fsSaveArtifact(targetFsId, prj.id, {
+            id: `${workflowId}_${step.key}_art`,
+            title: cleanPath,
+            artifactType: cleanPath.endsWith('.md') ? 'document' : 'code',
+            path: cleanPath,
+            content: out.artifactContent,
+            createdByName: step.agent,
+          });
+        }
+
+        if (Array.isArray(out.files)) {
+          let fIdx = 0;
+          for (const f of out.files.slice(0, 3)) {
+            if (f && typeof f === 'object' && typeof (f as { path?: unknown }).path === 'string' && typeof (f as { content?: unknown }).content === 'string') {
+              const fp = (f as { path: string }).path;
+              const fc = (f as { content: string }).content;
+              files.push({ path: fp, content: fc });
+              await fsSaveArtifact(targetFsId, prj.id, {
+                id: `${workflowId}_${step.key}_f${fIdx}`,
+                title: fp,
+                artifactType: 'code',
+                path: fp,
+                content: fc,
+                createdByName: step.agent,
+              });
+              fIdx += 1;
+            }
           }
         }
-      }
 
-      if (step.key === 'ceo_plan' && out.needsApproval) {
-        await fsRequestApproval(targetFsId, {
-          requestedByType: 'agent',
-          requestedByName: step.agent,
-          category: 'product_release',
-          title: `Approve build scope for ${prj.name}`,
-          description: summary,
-        });
-      }
+        if (step.key === 'ceo_plan' && out.needsApproval) {
+          await fsRequestApproval(targetFsId, {
+            requestedByType: 'agent',
+            requestedByName: step.agent,
+            category: 'product_release',
+            title: `Approve build scope for ${prj.name}`,
+            description: summary,
+          });
+        }
 
-      if (step.key === 'qa_security_review') {
-        const passed = Boolean(out.passed);
-        const findings = Array.isArray(out.findings) ? out.findings.map(String) : [];
-        runState.validationSummary = {
-          passedChecks: passed ? 1 : 0,
-          failedChecks: passed ? 0 : 1,
-          securityStatus: passed ? 'passed' : 'review_required',
-          securityFindings: findings.length,
-          errors: passed ? [] : findings,
-        };
-        await appendTestResult(targetFsId, prj.id, {
-          suiteName: 'QA & Security Review (AI Static Review)',
-          runType: 'security_scan',
-          status: passed ? 'passed' : 'failed',
-          passedCount: passed ? 1 : 0,
-          failedCount: passed ? 0 : 1,
-          output: findings.join('\n') || summary,
-        });
-      }
+        if (step.key === 'qa_security_review') {
+          const passed = Boolean(out.passed);
+          const findings = Array.isArray(out.findings) ? out.findings.map(String) : [];
+          runState.validationSummary = {
+            passedChecks: passed ? 1 : 0,
+            failedChecks: passed ? 0 : 1,
+            securityStatus: passed ? 'passed' : 'review_required',
+            securityFindings: findings.length,
+            errors: passed ? [] : findings,
+          };
+          await appendTestResult(targetFsId, prj.id, {
+            suiteName: 'QA & Security Review (AI Static Review)',
+            runType: 'security_scan',
+            status: passed ? 'passed' : 'failed',
+            passedCount: passed ? 1 : 0,
+            failedCount: passed ? 0 : 1,
+            output: findings.join('\n') || summary,
+          });
+        }
 
-      if (step.key === 'ceo_report') {
-        await fsSendMessage(targetFsId, {
-          channel: 'executive',
-          senderName: step.agent,
-          receiverLabel: 'Founder',
-          messageType: 'report',
-          priority: 'high',
-          content: summary,
-        });
-        await fsRecordDecision(targetFsId, {
-          title: `Completed AI build artifacts for ${prj.name}`,
-          rationale: summary,
-          decidedByName: step.agent,
-          category: 'product',
-          impact: 'high',
-        });
-      }
+        if (step.key === 'ceo_report') {
+          await fsSendMessage(targetFsId, {
+            channel: 'executive',
+            senderName: step.agent,
+            receiverLabel: 'Founder',
+            messageType: 'report',
+            priority: 'high',
+            content: summary,
+          });
+          await fsRecordDecision(targetFsId, {
+            title: `Completed AI build artifacts for ${prj.name}`,
+            rationale: summary,
+            decidedByName: step.agent,
+            category: 'product',
+            impact: 'high',
+          });
+        }
 
-      priorContext += `\n[${step.key}] ${summary}`;
-      setGeneratedFiles([...files]);
-      setActiveRun({ ...runState, tasks: [...runState.tasks], actions: [...runState.actions] });
+        priorContext += `\n[${step.key}] ${summary}`;
+        setGeneratedFiles([...files]);
+        setActiveRun({ ...runState, tasks: [...runState.tasks], actions: [...runState.actions] });
+      } catch (stepErr) {
+        const msg = stepErr instanceof Error ? stepErr.message : String(stepErr);
+        runState.status = 'failed';
+        runState.errorMessage = msg;
+        runState.tasks[i] = { ...runState.tasks[i], state: 'failed', evidence: msg };
+        await upsertWorkflowStep(targetFsId, prj.id, workflowId, {
+          stepKey: step.key,
+          assignedAgent: step.agent,
+          status: 'failed',
+          attemptCount: runState.tasks[i].attemptCount,
+          errorMessage: msg.slice(0, 1500),
+        });
+        await updateWorkflowCheckpoint(targetFsId, prj.id, workflowId, {
+          status: 'failed',
+          currentStage: step.key,
+          checkpoint: JSON.stringify({ completedKeys: Array.from(completedSet) }),
+          errorMessage: msg.slice(0, 1500),
+        });
+        setResumeState({
+          projectId: prj.id,
+          projectName: prj.name,
+          workflowId,
+          completedKeys: Array.from(completedSet),
+          priorContext,
+          files: [...files],
+        });
+        setActiveRun({ ...runState, tasks: [...runState.tasks], actions: [...runState.actions] });
+        throw stepErr;
+      }
     }
 
     runState.status = 'completed';
     runState.currentAgent = null;
+    setResumeState(null);
+    await updateWorkflowCheckpoint(targetFsId, prj.id, workflowId, {
+      status: 'completed',
+      currentStage: 'ceo_report',
+      checkpoint: JSON.stringify({ completedKeys: Array.from(completedSet) }),
+    });
     await appendAuditLog(targetFsId, {
       actorName: auth.currentUser.displayName || 'Founder',
       actorType: 'founder',
@@ -625,10 +746,11 @@ export function Phase4CommandCenter({
       });
 
       for (const t of (b.tasks ?? []).slice(0, 6)) {
-        await fsCreateTask(fsCompanyId, prj.id, {
+        await upsertIdempotentTask(fsCompanyId, prj.id, `sync_${t.id ?? t.title.slice(0, 24).replace(/\W+/g, '_')}`, {
           title: t.title,
           description: t.description,
           priority: t.priority || 'high',
+          status: 'pending',
         });
       }
       for (const a of (b.artifacts ?? []).slice(0, 12)) {
@@ -790,6 +912,11 @@ export function Phase4CommandCenter({
                   Cancel
                 </SecondaryButton>
               </>
+            )}
+            {resumeState && !running && (
+              <SecondaryButton onClick={() => void runServerlessFirestorePipeline(resumeState).catch((err) => setError(err instanceof Error ? err.message : String(err)))}>
+                <RefreshCw className="w-3.5 h-3.5" /> Resume checkpoint
+              </SecondaryButton>
             )}
             <PrimaryButton onClick={() => void handleStartRun()} disabled={running}>
               <Play className="w-3.5 h-3.5" />

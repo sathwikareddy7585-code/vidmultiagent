@@ -2,7 +2,9 @@ import { GoogleGenAI } from '@google/genai';
 import { resolveActiveAiProvider } from './aiProvider.ts';
 import { generateOllamaStructuredJSON } from './ollamaClient.ts';
 
-const MODEL_NAME = 'gemini-helium';
+import { resolveGeminiModel } from '../../api/_lib/model.js';
+
+const MODEL_NAME = resolveGeminiModel();
 const DEFAULT_TIMEOUT_MS = 90000;
 const MAX_RETRIES = 2;
 

@@ -3,7 +3,9 @@ import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import { devApiUsage, devProjects } from '../db/schema.ts';
 
-export const DEV_MODEL_NAME = 'gemini-helium';
+import { resolveGeminiModel } from '../../api/_lib/model.js';
+
+export const DEV_MODEL_NAME = resolveGeminiModel();
 const DEFAULT_CALL_TIMEOUT_MS = 60000;
 const MAX_RETRIES = 2;
 

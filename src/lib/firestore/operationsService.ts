@@ -16,7 +16,8 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase.ts';
-import { clampStr, clampStringArray, LIMITS, makeDocId, sha256Hex } from './constants.ts';
+import { clampStr, clampStringArray, LIMITS, makeDocId, sanitizeCode, sanitizeId, sha256Hex } from './constants.ts';
+import type { FsWorkflowStep } from './extendedService.ts';
 import type {
   FsAgent,
   FsApproval,
@@ -319,6 +320,273 @@ export async function acquireWorkflowLeaseTransaction(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function createIdempotentWorkflow(
+  companyId: string,
+  projectId: string,
+  input: { id: string; name: string; maxRetries?: number; currentStage?: string; checkpoint?: string },
+): Promise<FsWorkflow> {
+  const ownerId = uid();
+  const id = sanitizeId(input.id, 'wf');
+  const path = `companies/${companyId}/projects/${projectId}/workflows/${id}`;
+  const ref = doc(db, path);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      return existing.data() as FsWorkflow;
+    }
+    await setDoc(ref, {
+      id,
+      companyId,
+      projectId,
+      ownerId,
+      name: clampStr(input.name, LIMITS.WORKFLOW_NAME_MAX),
+      status: 'running',
+      currentStage: clampStr(input.currentStage || 'initialized', LIMITS.STAGE_MAX),
+      ...(input.checkpoint ? { checkpoint: clampStr(input.checkpoint, LIMITS.CHECKPOINT_MAX) } : {}),
+      retryCount: 0,
+      maxRetries: Math.min(Math.max(input.maxRetries ?? 2, 0), 50),
+      leaseHolder: ownerId,
+      leaseExpiresAt: Timestamp.fromMillis(Date.now() + 120_000),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    const snap = await getDoc(ref);
+    return snap.data() as FsWorkflow;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateWorkflowCheckpoint(
+  companyId: string,
+  projectId: string,
+  workflowId: string,
+  patch: {
+    status: FsWorkflow['status'];
+    currentStage?: string;
+    checkpoint?: string;
+    retryCount?: number;
+    errorMessage?: string;
+    leaseSeconds?: number;
+  },
+): Promise<void> {
+  const holder = uid();
+  const path = `companies/${companyId}/projects/${projectId}/workflows/${sanitizeId(workflowId, 'wf')}`;
+  try {
+    const payload: Record<string, unknown> = {
+      status: patch.status,
+      updatedAt: serverTimestamp(),
+    };
+    if (patch.currentStage !== undefined) payload.currentStage = clampStr(patch.currentStage, LIMITS.STAGE_MAX);
+    if (patch.checkpoint !== undefined) payload.checkpoint = clampStr(patch.checkpoint, LIMITS.CHECKPOINT_MAX);
+    if (patch.retryCount !== undefined) payload.retryCount = Math.min(Math.max(Math.round(patch.retryCount), 0), 50);
+    if (patch.errorMessage !== undefined) payload.errorMessage = clampStr(patch.errorMessage, LIMITS.ERROR_MSG_MAX);
+    if (patch.status === 'running') {
+      payload.leaseHolder = holder;
+      payload.leaseExpiresAt = Timestamp.fromMillis(Date.now() + (patch.leaseSeconds ?? 120) * 1000);
+    } else {
+      payload.leaseExpiresAt = null;
+    }
+    await updateDoc(doc(db, path), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function upsertWorkflowStep(
+  companyId: string,
+  projectId: string,
+  workflowId: string,
+  input: {
+    stepKey: string;
+    assignedAgent?: string;
+    status: FsWorkflowStep['status'];
+    attemptCount: number;
+    checkpoint?: string;
+    errorMessage?: string;
+  },
+): Promise<void> {
+  const ownerId = uid();
+  const safeWfId = sanitizeId(workflowId, 'wf');
+  const safeStepKey = clampStr(input.stepKey, 80);
+  const stepId = sanitizeId(`${safeWfId}_${safeStepKey}`, 'stp');
+  const path = `companies/${companyId}/projects/${projectId}/workflow_steps/${stepId}`;
+  const ref = doc(db, path);
+  try {
+    const existing = await getDoc(ref);
+    const attemptCount = Math.min(Math.max(Math.round(input.attemptCount), 0), 20);
+    if (!existing.exists()) {
+      await setDoc(ref, {
+        id: stepId,
+        companyId,
+        projectId,
+        ownerId,
+        workflowId: safeWfId,
+        stepKey: safeStepKey,
+        ...(input.assignedAgent ? { assignedAgent: clampStr(input.assignedAgent, LIMITS.DISPLAY_NAME_MAX) } : {}),
+        status: input.status,
+        attemptCount,
+        ...(input.checkpoint !== undefined ? { checkpoint: clampStr(input.checkpoint, LIMITS.CHECKPOINT_MAX) } : {}),
+        ...(input.errorMessage !== undefined ? { errorMessage: clampStr(input.errorMessage, LIMITS.ERROR_MSG_MAX) } : {}),
+        leaseHolder: ownerId,
+        leaseExpiresAt: input.status === 'running' ? Timestamp.fromMillis(Date.now() + 90_000) : null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const update: Record<string, unknown> = {
+        status: input.status,
+        attemptCount,
+        updatedAt: serverTimestamp(),
+      };
+      if (input.assignedAgent !== undefined) update.assignedAgent = clampStr(input.assignedAgent, LIMITS.DISPLAY_NAME_MAX);
+      if (input.checkpoint !== undefined) update.checkpoint = clampStr(input.checkpoint, LIMITS.CHECKPOINT_MAX);
+      if (input.errorMessage !== undefined) update.errorMessage = clampStr(input.errorMessage, LIMITS.ERROR_MSG_MAX);
+      if (input.status === 'running') {
+        update.leaseHolder = ownerId;
+        update.leaseExpiresAt = Timestamp.fromMillis(Date.now() + 90_000);
+      } else {
+        update.leaseExpiresAt = null;
+      }
+      await updateDoc(ref, update);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function listWorkflowsForProject(
+  companyId: string,
+  projectId: string,
+  maxItems = 15,
+): Promise<FsWorkflow[]> {
+  const path = `companies/${companyId}/projects/${projectId}/workflows`;
+  try {
+    const snap = await getDocs(query(collection(db, path), orderBy('updatedAt', 'desc'), limit(maxItems)));
+    return snap.docs.map((d) => d.data() as FsWorkflow);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function listWorkflowSteps(
+  companyId: string,
+  projectId: string,
+  workflowId: string,
+  maxItems = 30,
+): Promise<FsWorkflowStep[]> {
+  const path = `companies/${companyId}/projects/${projectId}/workflow_steps`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, path), where('workflowId', '==', sanitizeId(workflowId, 'wf')), limit(maxItems)),
+    );
+    return snap.docs.map((d) => d.data() as FsWorkflowStep);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function upsertIdempotentTask(
+  companyId: string,
+  projectId: string,
+  taskId: string,
+  input: {
+    title: string;
+    description?: string;
+    departmentId?: string;
+    assigneeAgentId?: string;
+    priority?: FsTask['priority'];
+    status: FsTask['status'];
+    resultOutput?: string;
+    reviewNotes?: string;
+    attemptCount?: number;
+  },
+): Promise<void> {
+  const ownerId = uid();
+  const safeTaskId = sanitizeId(taskId, 'tsk');
+  const path = `companies/${companyId}/projects/${projectId}/tasks/${safeTaskId}`;
+  const ref = doc(db, path);
+  try {
+    const existing = await getDoc(ref);
+    if (!existing.exists()) {
+      await setDoc(ref, {
+        id: safeTaskId,
+        companyId,
+        projectId,
+        ownerId,
+        ...(input.departmentId ? { departmentId: clampStr(input.departmentId, LIMITS.ID_MAX) } : {}),
+        ...(input.assigneeAgentId ? { assigneeAgentId: clampStr(input.assigneeAgentId, LIMITS.ID_MAX) } : {}),
+        title: clampStr(input.title, LIMITS.TASK_TITLE_MAX),
+        description: clampStr(input.description, LIMITS.TASK_DESC_MAX),
+        status: input.status,
+        priority: input.priority || 'high',
+        dependsOnTaskIds: [],
+        ...(input.resultOutput ? { resultOutput: clampStr(input.resultOutput, LIMITS.TASK_OUTPUT_MAX) } : {}),
+        ...(input.reviewNotes ? { reviewNotes: clampStr(input.reviewNotes, LIMITS.TASK_REVIEW_MAX) } : {}),
+        attemptCount: Math.min(Math.max(Math.round(input.attemptCount ?? 1), 0), 100),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const prev = existing.data() as FsTask;
+      if (prev.status === 'completed' || prev.status === 'cancelled') return;
+      await updateDoc(ref, {
+        status: input.status,
+        ...(input.resultOutput !== undefined ? { resultOutput: clampStr(input.resultOutput, LIMITS.TASK_OUTPUT_MAX) } : {}),
+        ...(input.reviewNotes !== undefined ? { reviewNotes: clampStr(input.reviewNotes, LIMITS.TASK_REVIEW_MAX) } : {}),
+        attemptCount: Math.min(Math.max(Math.round(input.attemptCount ?? (prev.attemptCount || 0) + 1), 0), 100),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function createDynamicAgent(
+  companyId: string,
+  input: {
+    departmentId: string;
+    managerAgentId?: string;
+    name: string;
+    designation: string;
+    responsibilities: string;
+    skills?: string[];
+    systemPrompt?: string;
+  },
+): Promise<FsAgent> {
+  const ownerId = uid();
+  const id = makeDocId('emp');
+  const employeeCode = sanitizeCode(`DYN_${Math.floor(100 + Math.random() * 899)}`);
+  const path = `companies/${companyId}/agents/${id}`;
+  try {
+    await setDoc(doc(db, path), {
+      id,
+      companyId,
+      ownerId,
+      departmentId: sanitizeId(input.departmentId, 'dept'),
+      employeeCode,
+      name: clampStr(input.name, LIMITS.DISPLAY_NAME_MAX),
+      designation: clampStr(input.designation, LIMITS.DISPLAY_NAME_MAX),
+      tier: 'employee',
+      ...(input.managerAgentId ? { managerAgentId: sanitizeId(input.managerAgentId, 'agent') } : {}),
+      responsibilities: clampStr(input.responsibilities, LIMITS.AGENT_RESPS_MAX),
+      skills: clampStringArray(input.skills, LIMITS.AGENT_SKILLS_MAX, LIMITS.AGENT_SKILL_LEN_MAX),
+      systemPrompt: clampStr(
+        input.systemPrompt || `You are ${input.name}, ${input.designation}. Responsibilities: ${input.responsibilities}`,
+        LIMITS.AGENT_PROMPT_MAX,
+      ),
+      status: 'active',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    const snap = await getDoc(doc(db, path));
+    return snap.data() as FsAgent;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
 

@@ -4,6 +4,7 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import { detectExecutionCapabilities } from './executionWorker.ts';
 import { generateStructuredJSON } from './gemini.ts';
 import { resolveActiveAiProvider } from './aiProvider.ts';
+import { DEV_MODEL_NAME } from './geminiTools.ts';
 
 export type CapabilityStatus = 'available' | 'limited' | 'unavailable';
 
@@ -122,7 +123,7 @@ export async function buildCapabilityRegistry(): Promise<CapabilityRegistryRepor
       category: 'ai',
       status: hasGeminiKey && aiResolved.active !== 'unavailable' ? 'available' : 'unavailable',
       details: hasGeminiKey
-        ? `Active provider: ${aiResolved.active} (${aiResolved.model || 'gemini-helium'}). Zero manual API key entry.`
+        ? `Active provider: ${aiResolved.active} (${aiResolved.model || DEV_MODEL_NAME}). Zero manual API key entry.`
         : aiResolved.reason,
     },
     {
@@ -189,12 +190,12 @@ export async function buildCapabilityRegistry(): Promise<CapabilityRegistryRepor
     'Server-side firebase-admin cannot write Firestore on Starter Tier projects; client SDK sync enforces security rules.',
     'Single-app cloud preview cannot host separately generated nested applications as live sub-URLs; export ZIP to run locally.',
     'No Docker daemon, pip, FastAPI, or pytest inside this container; Python stdlib checks (py_compile, unittest) and Node checks (node --check, node --test) execute natively.',
-    'Free Tier daily Gemini quota applies (~20 req/day on gemini-helium); workflows pause cleanly with saved checkpoints when rate-limited.',
+    `Free Tier daily Gemini quota applies (~20 req/day on ${DEV_MODEL_NAME}); workflows pause cleanly with saved checkpoints when rate-limited.`,
   ];
 
   return {
     checkedAt,
-    modelName: aiResolved.model || 'gemini-helium',
+    modelName: aiResolved.model || DEV_MODEL_NAME,
     firebaseProjectId: firebaseConfig.projectId,
     firestoreDatabaseId: (firebaseConfig as Record<string, string>)['firestoreDatabaseId'] || '',
     capabilities,

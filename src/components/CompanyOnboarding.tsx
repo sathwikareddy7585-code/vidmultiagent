@@ -145,8 +145,10 @@ export function CompanyOnboarding({
           await updateCompanyProfile(fsCompany.id, { ceoStrategicPlan: planText });
           finalCompany = { ...fsCompany, ceoStrategicPlan: planText };
         }
-      } catch {
-        // Honest behavior: leave ceoStrategicPlan empty if GEMINI_API_KEY / endpoint is unavailable
+      } catch (planErr) {
+        // Honest behavior: keep company safely created and note why CEO planning was skipped
+        const reason = planErr instanceof Error ? planErr.message : 'CEO planning endpoint unavailable.';
+        console.warn('[CompanyOnboarding] CEO strategic plan skipped:', reason);
       }
 
       onCreated(mapFsCompanyToCompany(finalCompany));

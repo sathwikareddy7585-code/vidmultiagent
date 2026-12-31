@@ -96,11 +96,15 @@ import {
   getPhase4RunState,
   startPhase4AutonomousRun,
 } from './src/server/agentRuntimeEngine.ts';
-import capabilitiesHandler from './api/capabilities.ts';
-import aiProbeHandler from './api/ai/probe.ts';
-import aiStepHandler from './api/ai/step.ts';
-import aiCeoPlanHandler from './api/ai/ceo-plan.ts';
-import type { ServerlessRequest, ServerlessResponse } from './api/_lib/http.ts';
+import {
+  handleAiCeoPlan,
+  handleAiProbe,
+  handleCapabilities,
+  handleWorkflowResume,
+  handleWorkflowStart,
+} from './api/_lib/router.ts';
+import { handleAiStep, handleGenerateTeam } from './api/_lib/aiStep.ts';
+import { getRequestId, type ServerlessRequest, type ServerlessResponse } from './api/_lib/http.ts';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -133,8 +137,19 @@ const aiLimiter = rateLimit({
 app.use('/api', apiLimiter);
 
 // Health endpoint (no DB probe on startup)
-app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'AutoCompany' });
+app.get('/api/health', (req, res) => {
+  const requestId = getRequestId(req as unknown as ServerlessRequest);
+  res.setHeader('X-Request-Id', requestId);
+  res.json({
+    ok: true,
+    success: true,
+    requestId,
+    status: 'ok',
+    service: 'AutoCompany',
+    runtime: 'express-local',
+    aiConfigured: Boolean(process.env['GEMINI_API_KEY']?.trim()),
+    checkedAt: new Date().toISOString(),
+  });
 });
 
 function parseId(raw: string): number | null {
@@ -2331,15 +2346,23 @@ const wrapServerless =
     void fn(req as unknown as ServerlessRequest, res as unknown as ServerlessResponse).catch(next);
   };
 
-app.all('/api/capabilities', wrapServerless(capabilitiesHandler));
-app.all('/api/ai/probe', wrapServerless(aiProbeHandler));
-app.all('/api/ai/step', wrapServerless(aiStepHandler));
-app.all('/api/ai/ceo-plan', wrapServerless(aiCeoPlanHandler));
+app.all('/api/capabilities', wrapServerless(handleCapabilities));
+app.all('/api/ai/probe', wrapServerless(handleAiProbe));
+app.all('/api/ai/step', wrapServerless(handleAiStep));
+app.all('/api/ai/ceo-plan', wrapServerless(handleAiCeoPlan));
+app.all('/api/ai/generate-team', wrapServerless(handleGenerateTeam));
+app.all('/api/workflows/start', wrapServerless(handleWorkflowStart));
+app.all('/api/workflows/resume', wrapServerless(handleWorkflowResume));
+app.all('/api/workflows/step', wrapServerless(handleAiStep));
 
 // Strict JSON 404 catch-all so /api/* never falls through to Vite source serving or SPA index.html
 app.use('/api', (req, res) => {
+  const requestId = getRequestId(req as unknown as ServerlessRequest);
+  res.setHeader('X-Request-Id', requestId);
   res.status(404).json({
     ok: false,
+    success: false,
+    requestId,
     code: 'API_ENDPOINT_MISSING',
     error: `API endpoint "${req.originalUrl}" not found.`,
   });
@@ -2348,12 +2371,20 @@ app.use('/api', (req, res) => {
 // Global JSON error handler for malformed payloads or unexpected middleware errors
 app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
   if (req.path.startsWith('/api')) {
-    console.error('Unhandled API error:', err);
+    const requestId = getRequestId(req as unknown as ServerlessRequest);
+    console.error('Unhandled API error:', requestId, err);
     const status = typeof (err as { status?: number })?.status === 'number'
       ? (err as { status: number }).status
       : 500;
     const message = err instanceof Error ? err.message : 'Unexpected server error';
-    res.status(status).json({ error: message });
+    res.setHeader('X-Request-Id', requestId);
+    res.status(status).json({
+      ok: false,
+      success: false,
+      requestId,
+      code: status === 400 ? 'INVALID_JSON' : 'INTERNAL_ERROR',
+      error: message,
+    });
     return;
   }
   next(err);

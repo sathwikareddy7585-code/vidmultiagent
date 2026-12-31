@@ -1,17 +1,48 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
   GitBranch,
+  Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   UserPlus,
   Wrench,
 } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
-import { listAgents, listDepartments, stableNumericId } from '../../lib/firestore/index.ts';
+import {
+  apiJsonRequest,
+  apiJsonRequestWithRetry,
+  shouldFallbackToFirestoreClient,
+} from '../../lib/apiClient.ts';
+import { auth } from '../../lib/firebase.ts';
+import {
+  appendAuditLog,
+  appendExecutionLog,
+  appendTestResult,
+  createDynamicAgent,
+  createIdempotentWorkflow,
+  createProject as fsCreateProject,
+  listAgents,
+  listDepartments,
+  listProjects,
+  listWorkflowsForProject,
+  listWorkflowSteps,
+  recordDecision,
+  recordUsage,
+  requestApproval,
+  saveArtifact,
+  sendMessage,
+  stableNumericId,
+  updateWorkflowCheckpoint,
+  upsertIdempotentTask,
+  upsertWorkflowStep,
+  type FsAgent,
+  type FsDepartment,
+  type FsWorkflow,
+} from '../../lib/firestore/index.ts';
 import type {
   Agent,
   ChainRunTrace,
@@ -49,6 +80,101 @@ const QUICK_DIRECTIVES = [
   'Audit our core product launch readiness risks and propose three measurable mitigations with owners.',
 ];
 
+type ChainStepKey =
+  | 'ceo_delegation'
+  | 'department_head_breakdown'
+  | 'team_lead_assignment'
+  | 'employee_execution'
+  | 'team_lead_review'
+  | 'employee_revision'
+  | 'department_report'
+  | 'ceo_synthesis';
+
+interface SavedCheckpointPayload {
+  directive: string;
+  departmentId: string;
+  departmentName: string;
+  departmentCode: string;
+  completedSteps: Partial<Record<ChainStepKey, Record<string, unknown>>>;
+  failedStep?: ChainStepKey | null;
+  revisionCount: number;
+  reviewVerdict?: string | null;
+  steps: ChainStepRecord[];
+  approvalCreated?: boolean;
+}
+
+interface ResumableWorkflowSummary {
+  workflowId: string;
+  projectId: string;
+  name: string;
+  status: FsWorkflow['status'];
+  currentStage: string;
+  errorMessage?: string;
+  checkpoint?: SavedCheckpointPayload;
+}
+
+function safeParseCheckpoint(raw?: string): SavedCheckpointPayload | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as SavedCheckpointPayload;
+    if (parsed && typeof parsed.directive === 'string' && parsed.completedSteps) {
+      return parsed;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function pickHierarchyActors(
+  fsDepts: FsDepartment[],
+  fsAgents: FsAgent[],
+  requestedDeptNumericId: string,
+  preferredDeptName?: string,
+) {
+  const ceo = fsAgents.find((a) => a.tier === 'ceo');
+  let dept: FsDepartment | undefined;
+  if (requestedDeptNumericId) {
+    dept = fsDepts.find((d) => String(stableNumericId(d.id)) === requestedDeptNumericId);
+  }
+  if (!dept && preferredDeptName) {
+    const lower = preferredDeptName.toLowerCase();
+    dept = fsDepts.find(
+      (d) =>
+        d.name.toLowerCase() === lower ||
+        d.name.toLowerCase().includes(lower) ||
+        lower.includes(d.name.toLowerCase()) ||
+        d.code.toLowerCase() === lower,
+    );
+  }
+  dept = dept || fsDepts[0];
+  if (!dept) {
+    throw new Error('No departments found in Cloud Firestore for this company. Re-initialize or verify departments first.');
+  }
+  const deptAgents = fsAgents.filter((a) => a.departmentId === dept!.id);
+  const head =
+    deptAgents.find((a) => a.id === dept!.headAgentId) ||
+    deptAgents.find((a) => a.tier === 'head' || a.tier === 'executive') ||
+    deptAgents[0];
+  const lead =
+    deptAgents.find((a) => a.id === dept!.teamLeadAgentId) ||
+    deptAgents.find((a) => a.tier === 'lead') ||
+    head;
+  const employee =
+    deptAgents.find((a) => a.tier === 'employee') ||
+    lead ||
+    head;
+
+  return {
+    dept,
+    ceoName: ceo ? `${ceo.name} (${ceo.designation})` : 'Elena Vance (CEO)',
+    headName: head ? `${head.name} (${head.designation})` : `${dept.name} Head`,
+    leadName: lead ? `${lead.name} (${lead.designation})` : `${dept.name} Team Lead`,
+    employeeName: employee ? `${employee.name} (${employee.designation})` : `${dept.name} Specialist`,
+    employeeId: employee?.id,
+  };
+}
+
 export function ActivationView({
   company,
   refreshKey,
@@ -59,6 +185,8 @@ export function ActivationView({
   onNavigate: (view: ViewKey) => void;
 }) {
   const [departments, setDepartments] = useState<Department[]>([]);
+  const [fsDeptsCache, setFsDeptsCache] = useState<FsDepartment[]>([]);
+  const [fsAgentsCache, setFsAgentsCache] = useState<FsAgent[]>([]);
   const [limitsData, setLimitsData] = useState<WorkflowLimitsSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -66,8 +194,12 @@ export function ActivationView({
   const [directive, setDirective] = useState(QUICK_DIRECTIVES[0]);
   const [targetDeptId, setTargetDeptId] = useState('');
   const [runningChain, setRunningChain] = useState(false);
+  const [activeStageNote, setActiveStageNote] = useState<string | null>(null);
   const [chainError, setChainError] = useState<string | null>(null);
   const [trace, setTrace] = useState<ChainRunTrace | null>(null);
+  const [savedWorkflows, setSavedWorkflows] = useState<ResumableWorkflowSummary[]>([]);
+  const [activeWfMeta, setActiveWfMeta] = useState<{ projectId: string; workflowId: string } | null>(null);
+  const controlRef = useRef<'run' | 'pause' | 'cancel'>('run');
 
   // Dynamic employee generator state
   const [hireDeptId, setHireDeptId] = useState('');
@@ -85,7 +217,14 @@ export function ActivationView({
   const [firestoreMode, setFirestoreMode] = useState(Boolean(fsCompanyId));
 
   const loadFromFirestore = async (targetFsId: string) => {
-    const [fsDepts, fsAgents] = await Promise.all([listDepartments(targetFsId, 50), listAgents(targetFsId, 100)]);
+    const [fsDepts, fsAgents, fsProjects] = await Promise.all([
+      listDepartments(targetFsId, 50),
+      listAgents(targetFsId, 120),
+      listProjects(targetFsId, 15).catch(() => []),
+    ]);
+    setFsDeptsCache(fsDepts);
+    setFsAgentsCache(fsAgents);
+
     const mapped: Department[] = fsDepts.map((d) => ({
       id: stableNumericId(d.id),
       companyId: company.id,
@@ -102,19 +241,58 @@ export function ActivationView({
     }));
     setDepartments(mapped);
     if (!hireDeptId && mapped.length > 0) setHireDeptId(String(mapped[0].id));
+
+    const recentExecs: WorkflowLimitsSnapshot['recentExecutions'] = [];
+    const resumables: ResumableWorkflowSummary[] = [];
+
+    const primaryProject = fsProjects[0];
+    if (primaryProject) {
+      const wfs = await listWorkflowsForProject(targetFsId, primaryProject.id, 10).catch(() => []);
+      for (const wf of wfs) {
+        const cp = safeParseCheckpoint(wf.checkpoint);
+        if (cp) {
+          resumables.push({
+            workflowId: wf.id,
+            projectId: primaryProject.id,
+            name: wf.name,
+            status: wf.status,
+            currentStage: wf.currentStage || 'pending',
+            errorMessage: wf.errorMessage,
+            checkpoint: cp,
+          });
+        }
+        const steps = await listWorkflowSteps(targetFsId, primaryProject.id, wf.id, 12).catch(() => []);
+        for (const st of steps) {
+          recentExecs.push({
+            id: stableNumericId(st.id),
+            agentName: st.assignedAgent || 'Agent',
+            workflowName: st.stepKey,
+            status: st.status === 'review' ? 'running' : st.status === 'paused' || st.status === 'cancelled' ? 'failed' : st.status,
+            durationMs: null,
+            retryCount: Math.max(0, st.attemptCount - 1),
+            inputSummary: wf.name,
+            outputSummary: st.checkpoint ? st.checkpoint.slice(0, 140) : null,
+            errorMessage: st.errorMessage ?? null,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+    }
+
+    setSavedWorkflows(resumables.slice(0, 5));
     setLimitsData({
       departmentCount: fsDepts.length,
       standardDepartmentTarget: 11,
       missingStandardDepartments: [],
       agentCount: fsAgents.length,
-      busyAgentCount: fsAgents.filter((a) => a.status === 'busy' || a.status === 'active').length,
+      busyAgentCount: fsAgents.filter((a) => a.status === 'busy').length,
       limits: {
         maxChainHops: 9,
         maxRevisions: 1,
-        maxAgentTimeoutMs: 45_000,
+        maxAgentTimeoutMs: 48_000,
         maxDynamicEmployeesPerCall: 3,
       },
-      recentExecutions: [],
+      recentExecutions: recentExecs.slice(0, 16),
     });
     setFirestoreMode(true);
   };
@@ -158,10 +336,591 @@ export function ActivationView({
     void load();
   }, [company.id, fsCompanyId, refreshKey]);
 
+  const executeFirestoreChain = async (options?: {
+    resumeWorkflow?: ResumableWorkflowSummary;
+  }) => {
+    const targetFsId = fsCompanyId;
+    if (!targetFsId) throw new Error('Firestore company ID is missing.');
+    if (!auth.currentUser) throw new Error('Please sign in with Google before running AI agents.');
+    if (!auth.currentUser.emailVerified) {
+      throw new Error('Please verify your email address before saving agent workflows to Cloud Firestore.');
+    }
+
+    const resume = options?.resumeWorkflow;
+    const effectiveDirective = (resume?.checkpoint?.directive || directive).trim();
+    if (effectiveDirective.length < 10) {
+      throw new Error('Please provide a directive of at least 10 characters.');
+    }
+
+    controlRef.current = 'run';
+    setRunningChain(true);
+    setChainError(null);
+    setActiveStageNote('Initializing checkpointed workflow in Cloud Firestore...');
+
+    const startedAt = Date.now();
+    let projectId = resume?.projectId || '';
+    if (!projectId) {
+      const existingProjects = await listProjects(targetFsId, 5).catch(() => []);
+      if (existingProjects.length > 0) {
+        projectId = existingProjects[0].id;
+      } else {
+        const created = await fsCreateProject(targetFsId, {
+          name: `${company.name} — Autonomous Operations`,
+          description: effectiveDirective,
+          priority: 'high',
+        });
+        projectId = created.id;
+      }
+    }
+
+    const workflowId = resume?.workflowId || `wf_chain_${Date.now()}`;
+    setActiveWfMeta({ projectId, workflowId });
+
+    const cp: SavedCheckpointPayload = resume?.checkpoint
+      ? {
+          ...resume.checkpoint,
+          completedSteps: { ...resume.checkpoint.completedSteps },
+          steps: [...resume.checkpoint.steps],
+          failedStep: null,
+        }
+      : {
+          directive: effectiveDirective,
+          departmentId: targetDeptId,
+          departmentName: '',
+          departmentCode: '',
+          completedSteps: {},
+          failedStep: null,
+          revisionCount: 0,
+          reviewVerdict: null,
+          steps: [
+            {
+              hop: 0,
+              stage: 'founder_directive',
+              actorName: auth.currentUser.displayName || 'Founder',
+              actorRole: 'Founder',
+              targetName: 'Elena Vance (CEO)',
+              summary: effectiveDirective,
+              outputPreview: effectiveDirective.slice(0, 600),
+              status: 'completed',
+              durationMs: 0,
+              retryCount: 0,
+              isRealGemini: false,
+            },
+          ],
+          approvalCreated: false,
+        };
+
+    const serializeCheckpoint = () => {
+      // Keep checkpoint compact under Firestore 8000-char rule bound
+      const compact: SavedCheckpointPayload = {
+        directive: cp.directive.slice(0, 600),
+        departmentId: cp.departmentId,
+        departmentName: cp.departmentName,
+        departmentCode: cp.departmentCode,
+        completedSteps: Object.fromEntries(
+          Object.entries(cp.completedSteps).map(([k, v]) => [
+            k,
+            v
+              ? {
+                  summary: typeof v.summary === 'string' ? v.summary.slice(0, 350) : '',
+                  selectedDepartment: v.selectedDepartment,
+                  deliverableTitle: v.deliverableTitle,
+                  taskTitle: v.taskTitle,
+                  verdict: v.verdict,
+                  score: v.score,
+                  needsFounderApproval: v.needsFounderApproval,
+                  needsHumanApproval: v.needsHumanApproval,
+                  approvalReason: typeof v.approvalReason === 'string' ? v.approvalReason.slice(0, 200) : undefined,
+                }
+              : v,
+          ]),
+        ),
+        failedStep: cp.failedStep ?? null,
+        revisionCount: cp.revisionCount,
+        reviewVerdict: cp.reviewVerdict ?? null,
+        steps: cp.steps.slice(-10).map((s) => ({
+          ...s,
+          summary: s.summary.slice(0, 220),
+          outputPreview: '',
+        })),
+        approvalCreated: cp.approvalCreated,
+      };
+      return JSON.stringify(compact).slice(0, 7800);
+    };
+
+    await createIdempotentWorkflow(targetFsId, projectId, {
+      id: workflowId,
+      name: `Chain: ${effectiveDirective.slice(0, 72)}`,
+      currentStage: 'ceo_delegation',
+      checkpoint: serializeCheckpoint(),
+    });
+
+    const fsDepts = fsDeptsCache.length > 0 ? fsDeptsCache : await listDepartments(targetFsId, 50);
+    const fsAgents = fsAgentsCache.length > 0 ? fsAgentsCache : await listAgents(targetFsId, 120);
+    let actors = pickHierarchyActors(
+      fsDepts,
+      fsAgents,
+      cp.departmentId,
+      cp.departmentName || undefined,
+    );
+
+    const buildPriorContext = () =>
+      Object.entries(cp.completedSteps)
+        .map(([k, v]) => `[${k}] ${typeof v?.summary === 'string' ? v.summary : ''}`)
+        .join('\n\n')
+        .slice(-9000);
+
+    const runStep = async (
+      stepKey: ChainStepKey,
+      hop: number,
+      actorName: string,
+      actorRole: string,
+      targetName: string,
+      extra?: { reviewFeedback?: string },
+    ): Promise<Record<string, unknown> | null> => {
+      if (controlRef.current !== 'run') {
+        const nextStatus = controlRef.current === 'pause' ? 'paused' : 'cancelled';
+        await updateWorkflowCheckpoint(targetFsId, projectId, workflowId, {
+          status: nextStatus,
+          currentStage: stepKey,
+          checkpoint: serializeCheckpoint(),
+          errorMessage: `Workflow ${nextStatus} by Founder before ${stepKey}.`,
+        });
+        setChainError(`Workflow ${nextStatus}. Saved progress remains in Cloud Firestore and can be resumed.`);
+        return null;
+      }
+
+      if (cp.completedSteps[stepKey]) {
+        return cp.completedSteps[stepKey]!;
+      }
+
+      setActiveStageNote(`Hop ${hop}: ${STAGE_LABELS[stepKey]} — ${actorName} → ${targetName}`);
+      await updateWorkflowCheckpoint(targetFsId, projectId, workflowId, {
+        status: 'running',
+        currentStage: stepKey,
+        checkpoint: serializeCheckpoint(),
+      });
+      await upsertWorkflowStep(targetFsId, projectId, workflowId, {
+        stepKey,
+        assignedAgent: actorName,
+        status: 'running',
+        attemptCount: 1,
+      });
+
+      try {
+        const { data } = await apiJsonRequestWithRetry<{
+          actor: string;
+          model: string;
+          durationMs: number;
+          output: Record<string, unknown>;
+        }>(
+          '/api/ai/step',
+          {
+            method: 'POST',
+            timeoutMs: 55_000,
+            body: JSON.stringify({
+              stepKey,
+              projectName: company.name,
+              companyName: company.name,
+              industry: company.industry,
+              departmentName: actors.dept.name,
+              availableDepartments: fsDepts.map((d) => d.name),
+              actorName,
+              actorRole,
+              targetName,
+              instruction: cp.directive,
+              priorContext: buildPriorContext(),
+              reviewFeedback: extra?.reviewFeedback,
+              idempotencyKey: `${workflowId}_${stepKey}`,
+            }),
+          },
+          { maxRetries: 2, baseDelayMs: 1200 },
+        );
+
+        const out = data.output || {};
+        const summary = typeof out.summary === 'string' ? out.summary : 'Completed.';
+        cp.completedSteps[stepKey] = out;
+
+        const preview =
+          (typeof out.deliverable === 'string' && out.deliverable) ||
+          (typeof out.reportMarkdown === 'string' && out.reportMarkdown) ||
+          (typeof out.executiveReport === 'string' && out.executiveReport) ||
+          (typeof out.delegatedObjective === 'string' && out.delegatedObjective) ||
+          (typeof out.workPlan === 'string' && out.workPlan) ||
+          (typeof out.taskBrief === 'string' && out.taskBrief) ||
+          (typeof out.feedback === 'string' && out.feedback) ||
+          '';
+
+        const stepRecord: ChainStepRecord = {
+          hop,
+          stage: stepKey,
+          actorName,
+          actorRole,
+          targetName,
+          summary,
+          outputPreview: preview.slice(0, 1200),
+          status: 'completed',
+          verdict: typeof out.verdict === 'string' ? out.verdict : undefined,
+          durationMs: data.durationMs,
+          retryCount: 0,
+          isRealGemini: true,
+        };
+        cp.steps = [...cp.steps.filter((s) => s.stage !== stepKey), stepRecord];
+
+        await upsertWorkflowStep(targetFsId, projectId, workflowId, {
+          stepKey,
+          assignedAgent: actorName,
+          status: 'completed',
+          attemptCount: 1,
+          checkpoint: summary.slice(0, 500),
+        });
+        await appendExecutionLog(targetFsId, projectId, {
+          stage: stepKey,
+          actorName,
+          level: 'info',
+          message: summary,
+          durationMs: data.durationMs,
+        });
+        await sendMessage(targetFsId, {
+          channel: 'executive',
+          senderName: actorName,
+          receiverLabel: targetName,
+          messageType:
+            stepKey === 'ceo_delegation' || stepKey === 'department_head_breakdown' || stepKey === 'team_lead_assignment'
+              ? 'delegation'
+              : stepKey === 'team_lead_review'
+                ? 'review'
+                : 'report',
+          priority: 'high',
+          content: preview ? `${summary}\n\n${preview}`.slice(0, 7500) : summary,
+        });
+        await recordUsage(targetFsId, {
+          category: 'ai_call',
+          model: data.model,
+          operation: stepKey,
+          status: 'ok',
+        });
+
+        // Update live trace progressively
+        setTrace({
+          companyId: company.id,
+          directive: cp.directive,
+          status: 'completed',
+          department: { id: stableNumericId(actors.dept.id), name: actors.dept.name, code: actors.dept.code },
+          participants: {
+            ceo: actors.ceoName,
+            head: actors.headName,
+            lead: actors.leadName,
+            employee: actors.employeeName,
+          },
+          reviewVerdict: cp.reviewVerdict ?? null,
+          revisionCount: cp.revisionCount,
+          totalDurationMs: Date.now() - startedAt,
+          taskId: null,
+          taskStatus: 'in_progress',
+          reportId: null,
+          approvalId: null,
+          steps: [...cp.steps],
+        });
+
+        return out;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        cp.failedStep = stepKey;
+        await upsertWorkflowStep(targetFsId, projectId, workflowId, {
+          stepKey,
+          assignedAgent: actorName,
+          status: 'failed',
+          attemptCount: 1,
+          errorMessage: msg.slice(0, 1500),
+        });
+        await updateWorkflowCheckpoint(targetFsId, projectId, workflowId, {
+          status: 'failed',
+          currentStage: stepKey,
+          checkpoint: serializeCheckpoint(),
+          errorMessage: msg.slice(0, 1500),
+        });
+        await appendExecutionLog(targetFsId, projectId, {
+          stage: stepKey,
+          actorName,
+          level: 'error',
+          message: msg,
+        });
+        throw err;
+      }
+    };
+
+    try {
+      // Hop 1: CEO Delegation
+      const ceoOut = await runStep(
+        'ceo_delegation',
+        1,
+        actors.ceoName,
+        'Chief Executive Officer',
+        actors.dept.name,
+      );
+      if (!ceoOut) return;
+
+      const selectedDept = typeof ceoOut.selectedDepartment === 'string' ? ceoOut.selectedDepartment : actors.dept.name;
+      if (!cp.departmentId) {
+        actors = pickHierarchyActors(fsDepts, fsAgents, '', selectedDept);
+      }
+      cp.departmentName = actors.dept.name;
+      cp.departmentCode = actors.dept.code;
+
+      if (ceoOut.needsFounderApproval && !cp.approvalCreated) {
+        await requestApproval(targetFsId, {
+          requestedByType: 'agent',
+          requestedByName: actors.ceoName,
+          category: 'strategic_directive',
+          title: `Approve directive execution: ${cp.directive.slice(0, 90)}`,
+          description:
+            (typeof ceoOut.approvalReason === 'string' && ceoOut.approvalReason) ||
+            (typeof ceoOut.summary === 'string' ? ceoOut.summary : 'CEO flagged external action or budget approval required.'),
+        });
+        cp.approvalCreated = true;
+      }
+
+      // Hop 2: Department Head Breakdown
+      const headOut = await runStep(
+        'department_head_breakdown',
+        2,
+        actors.headName,
+        `${actors.dept.name} Department Head`,
+        actors.leadName,
+      );
+      if (!headOut) return;
+
+      // Hop 3: Team Lead Assignment
+      const leadOut = await runStep(
+        'team_lead_assignment',
+        3,
+        actors.leadName,
+        `${actors.dept.name} Team Leader`,
+        actors.employeeName,
+      );
+      if (!leadOut) return;
+
+      const idempotentTaskId = `${workflowId}_task`;
+      const taskTitle =
+        typeof leadOut.taskTitle === 'string' ? leadOut.taskTitle : `${actors.dept.name} Execution Deliverable`;
+      await upsertIdempotentTask(targetFsId, projectId, idempotentTaskId, {
+        title: taskTitle,
+        description: typeof leadOut.taskBrief === 'string' ? leadOut.taskBrief : cp.directive,
+        departmentId: actors.dept.id,
+        assigneeAgentId: actors.employeeId,
+        status: 'in_progress',
+        attemptCount: 1,
+      });
+
+      // Hop 4: AI Employee Execution
+      const empOut = await runStep(
+        'employee_execution',
+        4,
+        actors.employeeName,
+        `${actors.dept.name} Specialist`,
+        actors.leadName,
+      );
+      if (!empOut) return;
+
+      if (empOut.needsHumanApproval && !cp.approvalCreated) {
+        await requestApproval(targetFsId, {
+          requestedByType: 'agent',
+          requestedByName: actors.employeeName,
+          category: 'external_action',
+          title: `Human approval requested: ${taskTitle.slice(0, 90)}`,
+          description:
+            (typeof empOut.approvalReason === 'string' && empOut.approvalReason) ||
+            'External action, financial commitment, or deployment requires Founder sign-off.',
+        });
+        cp.approvalCreated = true;
+      }
+
+      await upsertIdempotentTask(targetFsId, projectId, idempotentTaskId, {
+        title: taskTitle,
+        departmentId: actors.dept.id,
+        assigneeAgentId: actors.employeeId,
+        status: 'under_review',
+        resultOutput: typeof empOut.deliverable === 'string' ? empOut.deliverable : String(empOut.summary ?? ''),
+        attemptCount: 1,
+      });
+
+      // Hop 5: Team Lead Quality Review
+      const reviewOut = await runStep(
+        'team_lead_review',
+        5,
+        actors.leadName,
+        `${actors.dept.name} Quality Reviewer`,
+        actors.employeeName,
+      );
+      if (!reviewOut) return;
+
+      const verdict = typeof reviewOut.verdict === 'string' ? reviewOut.verdict : 'approved';
+      cp.reviewVerdict = verdict;
+
+      await appendTestResult(targetFsId, projectId, {
+        suiteName: `${actors.dept.name} Team Lead Quality Review`,
+        runType: 'integration',
+        status: verdict === 'approved' ? 'passed' : 'failed',
+        passedCount: verdict === 'approved' ? 1 : 0,
+        failedCount: verdict === 'approved' ? 0 : 1,
+        output: typeof reviewOut.feedback === 'string' ? reviewOut.feedback : String(reviewOut.summary ?? ''),
+      });
+
+      let finalDeliverable = typeof empOut.deliverable === 'string' ? empOut.deliverable : String(empOut.summary ?? '');
+
+      // Hop 6: Conditional Bounded Revision (max 1)
+      if (verdict === 'changes_requested' && cp.revisionCount < 1) {
+        cp.revisionCount = 1;
+        const revOut = await runStep(
+          'employee_revision',
+          6,
+          actors.employeeName,
+          `${actors.dept.name} Specialist (Revision)`,
+          actors.leadName,
+          {
+            reviewFeedback: typeof reviewOut.feedback === 'string' ? reviewOut.feedback : String(reviewOut.summary ?? ''),
+          },
+        );
+        if (!revOut) return;
+        finalDeliverable = typeof revOut.deliverable === 'string' ? revOut.deliverable : finalDeliverable;
+      }
+
+      await upsertIdempotentTask(targetFsId, projectId, idempotentTaskId, {
+        title: taskTitle,
+        departmentId: actors.dept.id,
+        assigneeAgentId: actors.employeeId,
+        status: verdict === 'blocked' ? 'blocked' : 'completed',
+        resultOutput: finalDeliverable,
+        reviewNotes: typeof reviewOut.feedback === 'string' ? reviewOut.feedback : undefined,
+        attemptCount: 1 + cp.revisionCount,
+      });
+
+      await saveArtifact(targetFsId, projectId, {
+        id: `${workflowId}_deliverable`,
+        title: taskTitle,
+        artifactType: 'document',
+        path: `deliverables/${actors.dept.code.toLowerCase()}-${workflowId}.md`,
+        content: finalDeliverable,
+        createdByName: actors.employeeName,
+      });
+
+      // Hop 7: Department Report
+      const deptRepOut = await runStep(
+        'department_report',
+        7,
+        actors.headName,
+        `${actors.dept.name} Department Head`,
+        actors.ceoName,
+      );
+      if (!deptRepOut) return;
+
+      await saveArtifact(targetFsId, projectId, {
+        id: `${workflowId}_dept_report`,
+        title: `${actors.dept.name} Report`,
+        artifactType: 'report',
+        path: `reports/${actors.dept.code.toLowerCase()}-${workflowId}.md`,
+        content: typeof deptRepOut.reportMarkdown === 'string' ? deptRepOut.reportMarkdown : String(deptRepOut.summary ?? ''),
+        createdByName: actors.headName,
+      });
+
+      // Hop 8: CEO Synthesis → Founder
+      const ceoSynthOut = await runStep(
+        'ceo_synthesis',
+        8,
+        actors.ceoName,
+        'Chief Executive Officer',
+        'Founder',
+      );
+      if (!ceoSynthOut) return;
+
+      const execReport =
+        typeof ceoSynthOut.executiveReport === 'string'
+          ? ceoSynthOut.executiveReport
+          : String(ceoSynthOut.summary ?? '');
+
+      await saveArtifact(targetFsId, projectId, {
+        id: `${workflowId}_ceo_report`,
+        title: `CEO Executive Synthesis`,
+        artifactType: 'report',
+        path: `reports/ceo-synthesis-${workflowId}.md`,
+        content: execReport,
+        createdByName: actors.ceoName,
+      });
+
+      await recordDecision(targetFsId, {
+        title: `Completed hierarchy workflow: ${cp.directive.slice(0, 100)}`,
+        rationale: typeof ceoSynthOut.summary === 'string' ? ceoSynthOut.summary : execReport.slice(0, 500),
+        decidedByName: actors.ceoName,
+        category: 'execution',
+        impact: 'high',
+      });
+
+      if (ceoSynthOut.needsFounderApproval && !cp.approvalCreated) {
+        await requestApproval(targetFsId, {
+          requestedByType: 'agent',
+          requestedByName: actors.ceoName,
+          category: 'executive_decision',
+          title: `Founder sign-off: ${taskTitle.slice(0, 90)}`,
+          description:
+            (typeof ceoSynthOut.approvalReason === 'string' && ceoSynthOut.approvalReason) ||
+            'CEO recommends Founder approval before external execution or deployment.',
+        });
+        cp.approvalCreated = true;
+      }
+
+      await updateWorkflowCheckpoint(targetFsId, projectId, workflowId, {
+        status: 'completed',
+        currentStage: 'ceo_synthesis',
+        checkpoint: serializeCheckpoint(),
+      });
+      await appendAuditLog(targetFsId, {
+        actorName: auth.currentUser.displayName || 'Founder',
+        actorType: 'founder',
+        action: 'chain_of_command.completed',
+        entityType: 'workflow',
+        entityId: workflowId,
+        details: `Completed hierarchical Gemini execution through ${actors.dept.name} (verdict: ${cp.reviewVerdict}, revisions: ${cp.revisionCount}).`,
+        level: 'info',
+      });
+
+      setTrace({
+        companyId: company.id,
+        directive: cp.directive,
+        status: 'completed',
+        department: { id: stableNumericId(actors.dept.id), name: actors.dept.name, code: actors.dept.code },
+        participants: {
+          ceo: actors.ceoName,
+          head: actors.headName,
+          lead: actors.leadName,
+          employee: actors.employeeName,
+        },
+        reviewVerdict: cp.reviewVerdict ?? null,
+        revisionCount: cp.revisionCount,
+        totalDurationMs: Date.now() - startedAt,
+        taskId: stableNumericId(idempotentTaskId),
+        taskStatus: verdict === 'blocked' ? 'blocked' : 'completed',
+        reportId: stableNumericId(`${workflowId}_ceo_report`),
+        approvalId: cp.approvalCreated ? 1 : null,
+        steps: [...cp.steps],
+      });
+      await load();
+    } finally {
+      setActiveStageNote(null);
+      setActiveWfMeta(null);
+      setRunningChain(false);
+    }
+  };
+
   const handleRunChain = async (e: React.FormEvent) => {
     e.preventDefault();
     if (firestoreMode) {
-      setChainError('Express chain-of-command runner is not deployed in Vercel serverless mode. Open Product Development → Phase 4 Execution Engine to run the 6-step real serverless AI pipeline and persist results to Firestore.');
+      try {
+        await executeFirestoreChain();
+      } catch (err) {
+        setChainError(err instanceof Error ? err.message : 'Unable to execute chain workflow.');
+        await load().catch(() => {});
+      }
       return;
     }
     setRunningChain(true);
@@ -172,6 +931,7 @@ export function ActivationView({
         `/api/companies/${company.id}/workflows/chain-of-command`,
         {
           method: 'POST',
+          timeoutMs: 180_000,
           body: JSON.stringify({
             directive: directive.trim(),
             departmentId: targetDeptId ? Number(targetDeptId) : null,
@@ -187,17 +947,90 @@ export function ActivationView({
     }
   };
 
+  const handleControl = (action: 'pause' | 'cancel') => {
+    controlRef.current = action;
+    setActiveStageNote(`Signaled "${action}" — checkpoint will save after the active step completes.`);
+  };
+
+  const handleResumeWorkflow = async (wf: ResumableWorkflowSummary) => {
+    try {
+      await executeFirestoreChain({ resumeWorkflow: wf });
+    } catch (err) {
+      setChainError(err instanceof Error ? err.message : 'Unable to resume workflow from checkpoint.');
+      await load().catch(() => {});
+    }
+  };
+
   const handleGenerateTeam = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!hireDeptId) return;
-    if (firestoreMode) {
-      setHireError('CHRO dynamic employee generation requires the full Express + Gemini backend. Your core 11 departments and specialist hierarchy are already stored in Cloud Firestore.');
-      return;
-    }
     setHiring(true);
     setHireError(null);
     setHireResult(null);
     try {
+      if (firestoreMode && fsCompanyId) {
+        const fsDept = fsDeptsCache.find((d) => String(stableNumericId(d.id)) === hireDeptId);
+        if (!fsDept) throw new Error('Selected department was not found in Firestore.');
+        const { data } = await apiJsonRequest<{
+          rationale: string;
+          durationMs: number;
+          employees: Array<{
+            name: string;
+            designation: string;
+            responsibilities: string;
+            skills: string[];
+            systemPrompt: string;
+          }>;
+        }>('/api/ai/generate-team', {
+          method: 'POST',
+          timeoutMs: 50_000,
+          body: JSON.stringify({
+            companyName: company.name,
+            industry: company.industry,
+            departmentName: fsDept.name,
+            departmentObjectives: fsDept.objectives || fsDept.description,
+            count: hireCount,
+            focusArea: focusArea.trim() || undefined,
+          }),
+        });
+        const createdAgents: Agent[] = [];
+        for (const emp of data.employees ?? []) {
+          const saved = await createDynamicAgent(fsCompanyId, {
+            departmentId: fsDept.id,
+            managerAgentId: fsDept.teamLeadAgentId || fsDept.headAgentId,
+            name: emp.name,
+            designation: emp.designation,
+            responsibilities: emp.responsibilities,
+            skills: emp.skills,
+            systemPrompt: emp.systemPrompt,
+          });
+          createdAgents.push({
+            id: stableNumericId(saved.id),
+            companyId: company.id,
+            departmentId: stableNumericId(fsDept.id),
+            employeeCode: saved.employeeCode,
+            name: saved.name,
+            designation: saved.designation,
+            tier: 'employee',
+            managerAgentId: null,
+            responsibilities: saved.responsibilities || '',
+            skills: saved.skills ?? [],
+            systemPrompt: saved.systemPrompt || '',
+            status: 'active',
+            currentTaskSummary: null,
+            performanceHistory: [],
+          });
+        }
+        setHireResult({
+          employees: createdAgents,
+          rationale: data.rationale || '',
+          durationMs: data.durationMs || 0,
+        });
+        setFocusArea('');
+        await load();
+        return;
+      }
+
       const { data: json } = await apiJsonRequest<{
         employees?: Agent[];
         rationale?: string;
@@ -267,6 +1100,7 @@ export function ActivationView({
 
   const missingDepts = limitsData?.missingStandardDepartments ?? [];
   const isPaused = company.workflowStatus === 'paused';
+  const resumable = savedWorkflows.filter((w) => w.status === 'failed' || w.status === 'paused' || w.status === 'running');
 
   return (
     <div className="space-y-8">
@@ -322,9 +1156,11 @@ export function ActivationView({
         <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#101624] p-4">
           <div className="text-xs text-slate-500 dark:text-slate-400">Agent Timeout & Retries</div>
           <div className="mt-1 text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-            {Math.round((limitsData?.limits.maxAgentTimeoutMs ?? 45000) / 1000)}s · 2 retries
+            {Math.round((limitsData?.limits.maxAgentTimeoutMs ?? 48000) / 1000)}s · 2 retries
           </div>
-          <div className="mt-1 text-xs text-slate-500">Exponential backoff, no mock fallbacks</div>
+          <div className="mt-1 text-xs text-slate-500">
+            {firestoreMode ? 'Active-session checkpointed (Firestore)' : 'Exponential backoff, no mock fallbacks'}
+          </div>
         </div>
       </section>
 
@@ -337,7 +1173,7 @@ export function ActivationView({
               Chain-of-Command Live Execution
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 max-w-3xl">
-              Executes sequentially via real Gemini API calls: Founder → CEO → Department Head → Team Lead → AI Employee → Task Result → Team Lead Review (max 1 revision) → Department Report → CEO Synthesis. All messages, tasks, and reports are persisted in PostgreSQL.
+              Executes sequentially via bounded Gemini steps: Founder → CEO → Department Head → Team Lead → AI Employee → Team Lead Review (max 1 revision) → Department Report → CEO Synthesis. Every checkpoint, task, communication, and report is persisted in {firestoreMode ? 'Cloud Firestore (active-session execution with pause/resume)' : 'PostgreSQL'}.
             </p>
           </div>
           <div className="text-xs text-slate-500 flex items-center gap-1.5">
@@ -388,14 +1224,28 @@ export function ActivationView({
                 ))}
               </select>
             </div>
-            <PrimaryButton type="submit" disabled={runningChain || isPaused || directive.trim().length < 10}>
-              <Play className="w-3.5 h-3.5" />
-              {runningChain ? 'Running multi-agent chain...' : 'Launch full chain'}
-            </PrimaryButton>
+            <div className="flex items-center gap-2">
+              {runningChain && firestoreMode && (
+                <>
+                  <SecondaryButton type="button" onClick={() => handleControl('pause')}>
+                    <Pause className="w-3.5 h-3.5" />
+                    Pause
+                  </SecondaryButton>
+                  <SecondaryButton type="button" onClick={() => handleControl('cancel')}>
+                    Cancel
+                  </SecondaryButton>
+                </>
+              )}
+              <PrimaryButton type="submit" disabled={runningChain || isPaused || directive.trim().length < 10}>
+                <Play className="w-3.5 h-3.5" />
+                {runningChain ? 'Running multi-agent chain...' : 'Launch full chain'}
+              </PrimaryButton>
+            </div>
           </div>
           {runningChain && (
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Executing 6–8 sequential Gemini agent calls through your reporting hierarchy. This typically takes 45–120 seconds.
+              {activeStageNote || 'Executing bounded sequential Gemini agent calls through your reporting hierarchy...'}
+              {activeWfMeta ? ` (checkpoint: ${activeWfMeta.workflowId})` : ''}
             </p>
           )}
         </form>
@@ -403,6 +1253,28 @@ export function ActivationView({
         {chainError && (
           <div className="p-3 rounded-md border border-rose-500/30 bg-rose-500/10 text-sm text-rose-700 dark:text-rose-300">
             {chainError}
+          </div>
+        )}
+
+        {resumable.length > 0 && firestoreMode && (
+          <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3.5 space-y-2">
+            <div className="text-xs font-semibold text-amber-800 dark:text-amber-300">
+              Saved checkpoints ready to resume or retry
+            </div>
+            <div className="space-y-1.5">
+              {resumable.map((wf) => (
+                <div key={wf.workflowId} className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="text-slate-700 dark:text-slate-300 truncate max-w-xl">
+                    <span className="font-mono uppercase text-[10px] mr-2 text-amber-600 dark:text-amber-400">{wf.status}</span>
+                    {wf.name} · stopped at <span className="font-mono">{wf.currentStage}</span>
+                  </div>
+                  <SecondaryButton type="button" onClick={() => void handleResumeWorkflow(wf)} disabled={runningChain || isPaused}>
+                    <RotateCcw className="w-3 h-3" />
+                    Resume from checkpoint
+                  </SecondaryButton>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 
@@ -430,7 +1302,7 @@ export function ActivationView({
                     onClick={() => onNavigate('tasks')}
                     className="text-indigo-600 dark:text-indigo-400 hover:underline font-mono tabular-nums"
                   >
-                    Task #{trace.taskId}
+                    Tasks
                   </button>
                 )}
                 {trace.reportId && (
@@ -439,7 +1311,7 @@ export function ActivationView({
                     onClick={() => onNavigate('reports')}
                     className="text-indigo-600 dark:text-indigo-400 hover:underline font-mono tabular-nums"
                   >
-                    Report #{trace.reportId}
+                    Reports
                   </button>
                 )}
                 {trace.approvalId && (
@@ -448,7 +1320,7 @@ export function ActivationView({
                     onClick={() => onNavigate('overview')}
                     className="text-amber-600 dark:text-amber-400 hover:underline font-mono tabular-nums"
                   >
-                    Approval #{trace.approvalId}
+                    Approval queued
                   </button>
                 )}
                 <button
@@ -479,8 +1351,6 @@ export function ActivationView({
                       {step.verdict && <span className="font-sans text-indigo-600 dark:text-indigo-400">{step.verdict}</span>}
                       <span>{(step.durationMs / 1000).toFixed(1)}s</span>
                       {step.retryCount > 0 && <span>{step.retryCount} retry</span>}
-                      {step.communicationId && <span>comm #{step.communicationId}</span>}
-                      {step.executionId && <span>exec #{step.executionId}</span>}
                     </div>
                   </div>
                   <p className="text-xs text-slate-700 dark:text-slate-300">{step.summary}</p>
@@ -591,7 +1461,7 @@ export function ActivationView({
 
           <div className="text-xs text-slate-600 dark:text-slate-300 space-y-2">
             <div className="flex items-center justify-between py-1.5 border-b border-slate-200 dark:border-slate-800">
-              <span>Current departments in PostgreSQL</span>
+              <span>Current departments in {firestoreMode ? 'Cloud Firestore' : 'PostgreSQL'}</span>
               <span className="font-mono tabular-nums font-medium">{limitsData?.departmentCount ?? 0}</span>
             </div>
             <div className="flex items-center justify-between py-1.5 border-b border-slate-200 dark:border-slate-800">
