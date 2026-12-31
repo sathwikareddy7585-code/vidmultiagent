@@ -1,6 +1,6 @@
 import type { Server } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import { verifySupabaseAccessToken } from '../../api/_lib/http.js';
 import { getOrCreateUser, getOwnedCompany } from './dbHelpers.ts';
 
 interface ClientMeta {
@@ -27,7 +27,7 @@ export function setupWebSocketServer(httpServer: Server): void {
         };
 
         if (msg.type === 'subscribe' && typeof msg.token === 'string') {
-          const decoded = await adminAuth.verifyIdToken(msg.token);
+          const decoded = await verifySupabaseAccessToken(msg.token);
           const user = await getOrCreateUser(
             decoded.uid,
             decoded.email ?? '',

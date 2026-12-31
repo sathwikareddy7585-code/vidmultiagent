@@ -1,4 +1,4 @@
-// Verbatim validation bounds synchronized with firebase-blueprint.json and firestore.rules
+// Validation bounds synchronized with supabase/migrations/0001_initial_schema.sql
 
 export const ID_PATTERN = /^[a-zA-Z0-9_\-]+$/;
 export const SLUG_PATTERN = /^[a-z0-9\-]+$/;

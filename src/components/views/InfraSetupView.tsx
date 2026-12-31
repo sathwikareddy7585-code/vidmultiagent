@@ -19,9 +19,9 @@ import {
   Bot,
   HardDrive,
 } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
 import type { Company, InfrastructureReport, InfraCheckItem, ServiceHealthState } from '../../types.ts';
-import { FirebaseReadinessPanel } from '../firebase/FirebaseReadinessPanel.tsx';
+import { SupabaseReadinessPanel } from '../supabase/SupabaseReadinessPanel.tsx';
 import { PageHeader, PrimaryButton, SecondaryButton, inputClassName } from '../ui.tsx';
 
 function statusBadge(status: ServiceHealthState) {
@@ -100,8 +100,8 @@ export function InfraSetupView({ activeCompany }: { activeCompany?: Company | nu
         setPullModelInput(r.hardware.activeProfile.recommendedModels[0]);
       }
     } catch (err) {
-      if (shouldFallbackToFirestoreClient(err)) {
-        setNotice('Running in Vercel Serverless + Cloud Firestore mode. Local Express/Ollama/Docker diagnostics (/api/infra/*) are only active in local self-hosted dev.');
+      if (shouldFallbackToSupabaseClient(err)) {
+        setNotice('Running in Vercel Serverless + Supabase PostgreSQL mode. Local Express/Ollama/Docker diagnostics (/api/infra/*) are only active in local self-hosted dev.');
         setReport(null);
         return;
       }
@@ -220,8 +220,8 @@ export function InfraSetupView({ activeCompany }: { activeCompany?: Company | nu
   return (
     <div className="space-y-6 max-w-5xl">
       <PageHeader
-        title="Native Google AI Studio Readiness"
-        description="Automatic capability check for platform-managed Gemini AI, PostgreSQL storage, workspace isolation, validation tools, and optional self-hosted local mode. Zero manual API keys required."
+        title="Supabase & Deployment Readiness"
+        description="Live diagnostics for Supabase PostgreSQL, Row Level Security, anonymous auth, Realtime, server-side Gemini AI, and optional local worker mode."
         actions={
           <SecondaryButton onClick={() => void loadStatus()} disabled={loading}>
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -230,8 +230,8 @@ export function InfraSetupView({ activeCompany }: { activeCompany?: Company | nu
         }
       />
 
-      {/* Complete Native Firebase & Cloud Firestore Readiness Panel */}
-      <FirebaseReadinessPanel activeCompany={activeCompany} />
+      {/* Complete Supabase PostgreSQL, Auth & Realtime Readiness Panel */}
+      <SupabaseReadinessPanel activeCompany={activeCompany} />
 
       {/* Native Capabilities vs Platform Limitations */}
       {report && (

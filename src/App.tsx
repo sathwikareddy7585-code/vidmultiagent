@@ -1,17 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   Building2,
+  CheckCircle2,
   CheckSquare,
   Code2,
+  Database,
   DollarSign,
   FolderKanban,
   GitBranch,
   HeadphonesIcon,
   LayoutDashboard,
-  MailCheck,
   Megaphone,
   Menu,
   MessageSquare,
@@ -27,12 +28,21 @@ import {
   Users,
   Video,
   X,
+  XCircle,
 } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from './lib/apiClient.ts';
-import { auth, getAuthToken, logOut, sendVerification } from './lib/firebase.ts';
-import { ensureUserProfile, listOwnedCompanies, mapFsCompanyToCompany } from './lib/firestore/index.ts';
+import {
+  ensureAnonymousSession,
+  getSupabaseClient,
+  initializeSupabaseRuntime,
+  type SupabaseStartupReport,
+} from './lib/supabase.ts';
+import {
+  ensureUserProfile,
+  listOwnedCompanies,
+  mapSbCompanyToCompany,
+  subscribeOwnedCompanies,
+} from './lib/supabase/index.ts';
 import type { Company, UserProfile, ViewKey } from './types.ts';
-import { AuthLanding } from './components/AuthLanding.tsx';
 import { CompanyOnboarding } from './components/CompanyOnboarding.tsx';
 import { OverviewView } from './components/views/OverviewView.tsx';
 import { ActivationView } from './components/views/ActivationView.tsx';
@@ -74,28 +84,45 @@ const NAV_ITEMS: Array<{ key: ViewKey; label: string; icon: React.ComponentType<
   { key: 'support', label: 'Customer Support', icon: HeadphonesIcon },
   { key: 'reports', label: 'Company Reports', icon: BarChart3 },
   { key: 'logs', label: 'Activity Logs', icon: Activity },
-  { key: 'infra_setup', label: 'Native Readiness', icon: Server },
+  { key: 'infra_setup', label: 'Supabase Readiness', icon: Server },
   { key: 'settings', label: 'Settings', icon: Settings },
 ];
 
+function userToProfile(u: { id: string; email?: string; user_metadata?: Record<string, unknown>; is_anonymous?: boolean }): UserProfile {
+  const meta = u.user_metadata ?? {};
+  const isAnon = Boolean(u.is_anonymous);
+  const rawName =
+    (typeof meta['display_name'] === 'string' && meta['display_name'].trim()) ||
+    (typeof meta['full_name'] === 'string' && meta['full_name'].trim()) ||
+    (typeof meta['name'] === 'string' && meta['name'].trim()) ||
+    (u.email ? u.email.split('@')[0] : isAnon ? 'Guest Founder' : 'Founder');
+  return {
+    id: 0,
+    uid: u.id,
+    email: u.email || '',
+    displayName: rawName,
+    role: 'founder',
+    isAnonymous: isAnon,
+  };
+}
+
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
-  const [signedIn, setSignedIn] = useState(false);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [companies, setCompanies] = useState<Company[]>([]);
   const [activeCompanyId, setActiveCompanyId] = useState<number | null>(null);
   const [loadingCompanies, setLoadingCompanies] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
+  const [startupReport, setStartupReport] = useState<SupabaseStartupReport | null>(null);
+  const [retryingConnection, setRetryingConnection] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [view, setView] = useState<ViewKey>('overview');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [refreshKey, setRefreshKey] = useState(0);
-  const [emailVerified, setEmailVerified] = useState(true);
-  const [verificationMsg, setVerificationMsg] = useState<string | null>(null);
-  const [verificationBusy, setVerificationBusy] = useState(false);
-  const [persistenceMode, setPersistenceMode] = useState<'hybrid' | 'firestore'>('hybrid');
-  const wsRef = useRef<WebSocket | null>(null);
+  const activeCompanyUnsubRef = useRef<(() => void) | null>(null);
+  const authListenerUnsubRef = useRef<(() => void) | null>(null);
+  const cancelledRef = useRef(false);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -106,133 +133,147 @@ export default function App() {
     }
   }, [theme]);
 
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      if (fbUser) {
-        setSignedIn(true);
-        setEmailVerified(Boolean(fbUser.emailVerified));
-        setVerificationMsg(null);
-        setLoadingCompanies(true);
-        setSessionError(null);
-        try {
-          if (fbUser.emailVerified) {
-            void ensureUserProfile(fbUser).catch((err) =>
-              console.warn('Firestore profile sync skipped:', err instanceof Error ? err.message : err),
+  const loadWorkspace = async (sessionUser: {
+    id: string;
+    email?: string;
+    user_metadata?: Record<string, unknown>;
+    is_anonymous?: boolean;
+  }) => {
+    if (cancelledRef.current) return;
+    const client = getSupabaseClient();
+    setUser(userToProfile(sessionUser));
+    setLoadingCompanies(true);
+    setSessionError(null);
+    try {
+      const { data: authData } = await client.auth.getUser();
+      if (authData.user) {
+        void ensureUserProfile(authData.user).catch((err) =>
+          console.warn('[supabase] Profile sync skipped:', err instanceof Error ? err.message : err),
+        );
+      }
+
+      const sbCompanies = await listOwnedCompanies(25);
+      if (cancelledRef.current) return;
+      const mapped = sbCompanies.map(mapSbCompanyToCompany);
+      setCompanies(mapped);
+      if (mapped.length > 0) {
+        setActiveCompanyId((prev) =>
+          prev && mapped.some((c) => c.id === prev) ? prev : mapped[0].id,
+        );
+        setShowOnboarding(false);
+      } else {
+        setActiveCompanyId(null);
+        setShowOnboarding(true);
+      }
+
+      activeCompanyUnsubRef.current?.();
+      activeCompanyUnsubRef.current = subscribeOwnedCompanies(
+        (updatedRows) => {
+          if (cancelledRef.current) return;
+          const nextList = updatedRows.map(mapSbCompanyToCompany);
+          setCompanies(nextList);
+          if (nextList.length > 0) {
+            setActiveCompanyId((prev) =>
+              prev && nextList.some((c) => c.id === prev) ? prev : nextList[0].id,
             );
           }
+          setRefreshKey((k) => k + 1);
+        },
+        25,
+      );
+    } catch (err) {
+      if (!cancelledRef.current) {
+        setSessionError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to load your Supabase workspace. Confirm SQL migrations and Anonymous Sign-Ins are enabled.',
+        );
+      }
+    } finally {
+      if (!cancelledRef.current) {
+        setLoadingCompanies(false);
+        setAuthReady(true);
+      }
+    }
+  };
 
-          try {
-            const [meRes, compRes] = await Promise.all([
-              apiJsonRequest<{ user: UserProfile }>('/api/auth/me'),
-              apiJsonRequest<{ companies: Company[] }>('/api/companies'),
-            ]);
-            setPersistenceMode('hybrid');
-            setUser(meRes.data.user);
-            const list: Company[] = compRes.data.companies ?? [];
-            setCompanies(list);
-            if (list.length > 0) {
-              setActiveCompanyId(list[0].id);
-              setShowOnboarding(false);
-            } else {
-              setShowOnboarding(true);
-            }
-          } catch (apiErr) {
-            if (!shouldFallbackToFirestoreClient(apiErr)) {
-              throw apiErr;
-            }
-            // Vercel / serverless mode: load founder profile & real companies directly from Cloud Firestore
-            setPersistenceMode('firestore');
-            setUser({
-              id: 0,
-              uid: fbUser.uid,
-              email: fbUser.email || '',
-              displayName: fbUser.displayName || fbUser.email?.split('@')[0] || 'Founder',
-              role: 'founder',
+  const runBootstrap = async (forceRefresh = false) => {
+    if (forceRefresh) {
+      setRetryingConnection(true);
+    } else {
+      setAuthReady(false);
+    }
+    setSessionError(null);
+    try {
+      const report = await initializeSupabaseRuntime({ forceRefresh });
+      if (cancelledRef.current) return;
+      setStartupReport(report);
+
+      if (!report.ready || !report.session) {
+        setSessionError(report.primaryError || 'Unable to verify Supabase connection.');
+        setAuthReady(true);
+        setLoadingCompanies(false);
+        return;
+      }
+
+      // Bind auth state listener once Supabase client is verified & active
+      authListenerUnsubRef.current?.();
+      const client = getSupabaseClient();
+      const { data: sub } = client.auth.onAuthStateChange((event, session) => {
+        if (cancelledRef.current) return;
+        if (event === 'SIGNED_OUT') {
+          activeCompanyUnsubRef.current?.();
+          activeCompanyUnsubRef.current = null;
+          setUser(null);
+          setCompanies([]);
+          setActiveCompanyId(null);
+          void ensureAnonymousSession()
+            .then((fresh) => loadWorkspace(fresh.user))
+            .catch((err) => {
+              if (!cancelledRef.current) {
+                setSessionError(err instanceof Error ? err.message : 'Unable to start guest session.');
+              }
             });
-            const fsCompanies = fbUser.emailVerified ? await listOwnedCompanies(25).catch(() => []) : [];
-            const mapped = fsCompanies.map(mapFsCompanyToCompany);
-            setCompanies(mapped);
-            if (mapped.length > 0) {
-              setActiveCompanyId(mapped[0].id);
-              setShowOnboarding(false);
-            } else {
-              setShowOnboarding(true);
-            }
-          }
-        } catch (err) {
-          console.error('Failed initial load:', err);
-          setSessionError(
-            err instanceof Error
-              ? err.message
-              : 'Unable to load your workspace. Please retry or sign in again.',
-          );
-        } finally {
-          setLoadingCompanies(false);
+        } else if (session?.user && (event === 'USER_UPDATED' || event === 'SIGNED_IN')) {
+          setUser(userToProfile(session.user));
         }
-      } else {
-        setSignedIn(false);
-        setEmailVerified(true);
-        setVerificationMsg(null);
-        setUser(null);
-        setCompanies([]);
-        setActiveCompanyId(null);
-        setSessionError(null);
-      }
-      setAuthReady(true);
-    });
-    return () => unsub();
-  }, []);
+      });
+      authListenerUnsubRef.current = () => sub.subscription.unsubscribe();
 
-  // Authenticated WebSocket room subscription (local Express dev only; Vercel uses Firestore onSnapshot)
+      await loadWorkspace(report.session.user);
+    } catch (err) {
+      if (!cancelledRef.current) {
+        setSessionError(
+          err instanceof Error
+            ? err.message
+            : 'Failed to establish a persistent Supabase anonymous session.',
+        );
+        setAuthReady(true);
+        setLoadingCompanies(false);
+      }
+    } finally {
+      if (!cancelledRef.current) {
+        setRetryingConnection(false);
+      }
+    }
+  };
+
   useEffect(() => {
-    const wsEnabled =
-      persistenceMode === 'hybrid' && (import.meta.env.DEV || import.meta.env.VITE_ENABLE_LOCAL_WS === 'true');
-    if (!wsEnabled || !signedIn || !activeCompanyId) return;
-    let closed = false;
-
-    const connect = async () => {
-      try {
-        const token = await getAuthToken();
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
-        wsRef.current = ws;
-
-        ws.onopen = () => {
-          ws.send(JSON.stringify({ type: 'subscribe', token, companyId: activeCompanyId }));
-        };
-
-        ws.onmessage = (evt) => {
-          try {
-            const msg = JSON.parse(String(evt.data));
-            if (msg.type === 'event') {
-              setRefreshKey((k) => k + 1);
-            }
-          } catch {
-            // ignore malformed frames
-          }
-        };
-
-        ws.onclose = () => {
-          if (!closed) {
-            wsRef.current = null;
-          }
-        };
-      } catch {
-        // silent reconnect avoided to prevent spam
-      }
-    };
-
-    void connect();
+    cancelledRef.current = false;
+    void runBootstrap(false);
     return () => {
-      closed = true;
-      wsRef.current?.close();
+      cancelledRef.current = true;
+      authListenerUnsubRef.current?.();
+      authListenerUnsubRef.current = null;
+      activeCompanyUnsubRef.current?.();
+      activeCompanyUnsubRef.current = null;
     };
-  }, [signedIn, activeCompanyId]);
+  }, []);
 
   const activeCompany = companies.find((c) => c.id === activeCompanyId) ?? null;
 
   const handleCompanyCreated = (created: Company) => {
-    setCompanies((prev) => [created, ...prev]);
+    setCompanies((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
     setActiveCompanyId(created.id);
     setShowOnboarding(false);
     setView('overview');
@@ -242,85 +283,103 @@ export default function App() {
     setCompanies((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
   };
 
-  const handleSendVerification = async () => {
-    setVerificationBusy(true);
-    setVerificationMsg(null);
-    try {
-      await sendVerification();
-      setVerificationMsg('Verification email sent. Check your inbox, then click Refresh status.');
-    } catch (err) {
-      setVerificationMsg(err instanceof Error ? err.message : 'Unable to send verification email right now.');
-    } finally {
-      setVerificationBusy(false);
-    }
-  };
-
-  const handleRefreshVerification = async () => {
-    if (!auth.currentUser) return;
-    setVerificationBusy(true);
-    setVerificationMsg(null);
-    try {
-      await auth.currentUser.reload();
-      await auth.currentUser.getIdToken(true);
-      const verified = Boolean(auth.currentUser.emailVerified);
-      setEmailVerified(verified);
-      if (verified) {
-        void ensureUserProfile(auth.currentUser).catch(() => {});
-      } else {
-        setVerificationMsg('Email is still unverified. Click the link in your inbox, then refresh again.');
-      }
-    } catch (err) {
-      setVerificationMsg(err instanceof Error ? err.message : 'Unable to refresh verification status.');
-    } finally {
-      setVerificationBusy(false);
-    }
-  };
-
-  if (!authReady) {
+  if (!authReady || loadingCompanies) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B0F1A] text-slate-500 text-sm">
-        Loading AutoCompany...
+        Opening AutoCompany workspace...
       </div>
     );
   }
 
-  if (!signedIn) {
-    return <AuthLanding />;
-  }
+  if (sessionError || (startupReport && !startupReport.ready)) {
+    const failedChecks = startupReport?.checks ?? [];
+    const primaryReason =
+      sessionError || startupReport?.primaryError || 'Unable to connect to Supabase.';
+    const hasConfigFailure = startupReport ? !startupReport.configured : false;
 
-  if (loadingCompanies) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B0F1A] text-slate-500 text-sm">
-        Preparing founder workspace...
-      </div>
-    );
-  }
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B0F1A] px-6 py-10 text-slate-900 dark:text-slate-100">
+        <div className="max-w-lg w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101624] p-7 space-y-5">
+          <div className="flex items-center gap-2.5 text-indigo-600 dark:text-indigo-400">
+            <Database className="w-5 h-5" />
+            <span className="font-display text-lg font-semibold tracking-tight text-slate-900 dark:text-white">
+              AutoCompany
+            </span>
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-base font-semibold">
+              {hasConfigFailure ? 'Connect Supabase to launch your workspace' : 'Supabase connection issue'}
+            </h1>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              AutoCompany opens directly with a persistent guest session backed by Supabase PostgreSQL and Row Level Security. Resolve the check(s) below and retry.
+            </p>
+          </div>
 
-  if (sessionError) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B0F1A] px-6">
-        <div className="max-w-md w-full rounded-lg border border-rose-500/30 bg-white dark:bg-[#101624] p-6 space-y-4">
-          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            Session verification issue
-          </h2>
-          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-            {sessionError}
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="px-3.5 py-2 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
-            >
-              Retry session
-            </button>
-            <button
-              type="button"
-              onClick={() => void logOut()}
-              className="px-3.5 py-2 rounded-md border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              Sign out
-            </button>
+          <div className="rounded-md border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-900 dark:text-rose-200 space-y-1">
+            <div className="font-semibold">Latest failure reason</div>
+            <div className="leading-relaxed break-words">{primaryReason}</div>
+          </div>
+
+          {failedChecks.length > 0 && (
+            <div className="rounded-md border border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800">
+              {failedChecks.map((check) => (
+                <div key={check.key} className="px-3.5 py-2.5 flex items-start gap-2.5 text-xs">
+                  {check.status === 'ready' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                  ) : check.status === 'warning' ? (
+                    <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                  ) : (
+                    <XCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+                  )}
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-slate-900 dark:text-slate-100">{check.label}</span>
+                      {check.code && (
+                        <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                          {check.code}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed break-words">
+                      {check.detail}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <ol className="text-xs text-slate-600 dark:text-slate-300 space-y-1.5 list-decimal list-inside leading-relaxed">
+            <li>Run <code className="font-mono">supabase/migrations/0001_initial_schema.sql</code> and <code className="font-mono">0002_realtime_and_worker.sql</code> in the Supabase SQL Editor.</li>
+            <li>Enable <strong>Anonymous Sign-Ins</strong> under Authentication → Providers → Anonymous.</li>
+            <li>Configure <code className="font-mono">VITE_SUPABASE_URL</code> and <code className="font-mono">VITE_SUPABASE_PUBLISHABLE_KEY</code> (public Publishable/anon key only — never a secret key).</li>
+            <li>Click <strong>Retry connection</strong> to re-verify live connectivity, guest auth, and schema tables.</li>
+          </ol>
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void runBootstrap(true)}
+                disabled={retryingConnection}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-xs font-medium"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${retryingConnection ? 'animate-spin' : ''}`} />
+                {retryingConnection ? 'Checking connection...' : 'Retry connection'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+                className="px-3 py-2 rounded-md border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                {theme === 'dark' ? 'Light mode' : 'Dark mode'}
+              </button>
+            </div>
+            {startupReport?.checkedAt && (
+              <span className="text-[10px] text-slate-400">
+                Checked {new Date(startupReport.checkedAt).toLocaleTimeString()}
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -332,14 +391,21 @@ export default function App() {
       <div className="min-h-screen bg-slate-50 dark:bg-[#0B0F1A] text-slate-900 dark:text-slate-100">
         <header className="h-14 px-6 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <span className="font-display text-base font-semibold tracking-tight">AutoCompany</span>
-          <button
-            type="button"
-            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-            className="p-2 rounded text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800"
-            aria-label="Toggle theme"
-          >
-            {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          </button>
+          <div className="flex items-center gap-2">
+            {user && (
+              <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400">
+                {user.isAnonymous ? 'Guest session' : user.displayName}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              className="p-2 rounded text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+              aria-label="Toggle theme"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
         </header>
         <CompanyOnboarding
           onCreated={handleCompanyCreated}
@@ -381,7 +447,7 @@ export default function App() {
         </select>
       </div>
 
-      {/* 18-item Navigation */}
+      {/* Navigation */}
       <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-0.5">
         {NAV_ITEMS.map(({ key, label, icon: Icon }) => {
           const active = view === key;
@@ -466,46 +532,19 @@ export default function App() {
               {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
             {user && (
-              <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400 max-w-[160px] truncate">
+              <button
+                type="button"
+                onClick={() => setView('settings')}
+                className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 max-w-[160px] truncate"
+                title={user.isAnonymous ? 'Guest session — link an account in Settings' : user.email}
+              >
                 {user.displayName}
-              </span>
+              </button>
             )}
           </div>
         </header>
 
         <main className="flex-1 p-5 sm:p-8 max-w-[1360px] w-full mx-auto">
-          {!emailVerified && (
-            <div className="mb-6 p-3.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-xs text-amber-900 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-              <div className="space-y-0.5">
-                <div className="font-semibold flex items-center gap-1.5">
-                  <MailCheck className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                  Verify your email address to enable Firestore writes
-                </div>
-                <p className="text-[11px] opacity-90">
-                  Security rules require a verified email claim. {verificationMsg ?? 'Open the verification link sent to your inbox.'}
-                </p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  disabled={verificationBusy}
-                  onClick={() => void handleSendVerification()}
-                  className="px-2.5 py-1.5 rounded border border-amber-600/40 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 hover:bg-amber-50 dark:hover:bg-slate-800 font-medium disabled:opacity-60"
-                >
-                  Send verification email
-                </button>
-                <button
-                  type="button"
-                  disabled={verificationBusy}
-                  onClick={() => void handleRefreshVerification()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-medium disabled:opacity-60"
-                >
-                  <RefreshCw className={`w-3 h-3 ${verificationBusy ? 'animate-spin' : ''}`} />
-                  Refresh status
-                </button>
-              </div>
-            </div>
-          )}
           {view === 'overview' && (
             <OverviewView
               company={activeCompany}

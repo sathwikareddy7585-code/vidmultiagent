@@ -1,9 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { FileText, Play, Plus, Send } from 'lucide-react';
-import { collection, getDocs, limit, orderBy, query } from 'firebase/firestore';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
-import { db } from '../../lib/firebase.ts';
-import { createMeeting as fsCreateMeeting, listAgents, stableNumericId, type FsMeeting } from '../../lib/firestore/index.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
+import {
+  createMeeting as sbCreateMeeting,
+  listAgents,
+  listMeetings,
+  stableNumericId,
+} from '../../lib/supabase/index.ts';
 import type { Agent, Company, Meeting, MeetingMessage } from '../../types.ts';
 import {
   EmptyState,
@@ -36,39 +39,36 @@ export function MeetingsView({ company, refreshKey }: { company: Company; refres
   const [agendaText, setAgendaText] = useState('');
   const [selectedAgentIds, setSelectedAgentIds] = useState<number[]>([]);
 
-  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+  const sbCompanyId = company.supabaseId;
 
   const loadList = async () => {
     setLoading(true);
     setError(null);
     try {
-      if (fsCompanyId) {
-        const [mSnap, fsAgents] = await Promise.all([
-          getDocs(query(collection(db, 'companies', fsCompanyId, 'meetings'), orderBy('createdAt', 'desc'), limit(25))),
-          listAgents(fsCompanyId, 50),
+      if (sbCompanyId) {
+        const [sbMeetings, sbAgents] = await Promise.all([
+          listMeetings(sbCompanyId, 25),
+          listAgents(sbCompanyId, 50),
         ]);
-        const list: Meeting[] = mSnap.docs.map((d) => {
-          const m = d.data() as FsMeeting;
-          return {
-            id: stableNumericId(m.id),
-            companyId: company.id,
-            departmentId: null,
-            title: m.title,
-            meetingType: m.meetingType,
-            topic: m.topic || '',
-            agenda: m.agenda || [],
-            participantAgentIds: [],
-            status: m.status === 'active' || m.status === 'completed' ? m.status : 'scheduled',
-            summary: m.summary || null,
-            minutes: null,
-            actionItems: [],
-            createdAt: new Date().toISOString(),
-          };
-        });
+        const list: Meeting[] = sbMeetings.map((m) => ({
+          id: stableNumericId(m.id),
+          companyId: company.id,
+          departmentId: null,
+          title: m.title,
+          meetingType: m.meetingType,
+          topic: m.topic || '',
+          agenda: m.agenda || [],
+          participantAgentIds: [],
+          status: m.status === 'active' || m.status === 'completed' ? m.status : 'scheduled',
+          summary: m.summary || null,
+          minutes: null,
+          actionItems: [],
+          createdAt: m.createdAt || new Date().toISOString(),
+        }));
         setMeetings(list);
         if (!selectedId && list.length > 0) setSelectedId(list[0].id);
         setAgents(
-          fsAgents.map((a) => ({
+          sbAgents.map((a) => ({
             id: stableNumericId(a.id),
             companyId: company.id,
             departmentId: null,
@@ -96,7 +96,7 @@ export function MeetingsView({ company, refreshKey }: { company: Company; refres
       if (!selectedId && list.length > 0) setSelectedId(list[0].id);
       setAgents(aRes.data.agents ?? []);
     } catch (err) {
-      if (!shouldFallbackToFirestoreClient(err)) {
+      if (!shouldFallbackToSupabaseClient(err)) {
         setError(err instanceof Error ? err.message : 'Unable to load meetings.');
       }
     } finally {
@@ -105,7 +105,7 @@ export function MeetingsView({ company, refreshKey }: { company: Company; refres
   };
 
   const loadRoom = async (meetingId: number) => {
-    if (fsCompanyId) {
+    if (sbCompanyId) {
       const m = meetings.find((x) => x.id === meetingId) ?? null;
       setActiveMeeting(m);
       setMessages([]);
@@ -124,7 +124,7 @@ export function MeetingsView({ company, refreshKey }: { company: Company; refres
 
   useEffect(() => {
     void loadList();
-  }, [company.id, fsCompanyId]);
+  }, [company.id, sbCompanyId]);
 
   useEffect(() => {
     if (selectedId) void loadRoom(selectedId);
@@ -134,8 +134,8 @@ export function MeetingsView({ company, refreshKey }: { company: Company; refres
     e.preventDefault();
     setError(null);
     try {
-      if (fsCompanyId) {
-        const created = await fsCreateMeeting(fsCompanyId, {
+      if (sbCompanyId) {
+        const created = await sbCreateMeeting(sbCompanyId, {
           title,
           meetingType,
           topic,
@@ -178,8 +178,8 @@ export function MeetingsView({ company, refreshKey }: { company: Company; refres
   const handleRunRound = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!selectedId) return;
-    if (fsCompanyId) {
-      setError('Live multi-agent meeting rounds require the full Express + Gemini backend. Meeting agenda records are persisted in Cloud Firestore.');
+    if (sbCompanyId) {
+      setError('Live multi-agent meeting rounds require the full Express + Gemini backend. Meeting agenda records are persisted in Supabase.');
       return;
     }
     setBusyRound(true);
@@ -201,7 +201,7 @@ export function MeetingsView({ company, refreshKey }: { company: Company; refres
 
   const handleSummarize = async () => {
     if (!selectedId) return;
-    if (fsCompanyId) {
+    if (sbCompanyId) {
       setError('Meeting summarization requires the full Express + Gemini backend.');
       return;
     }

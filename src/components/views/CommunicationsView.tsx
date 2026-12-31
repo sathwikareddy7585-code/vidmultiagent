@@ -1,9 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Search } from 'lucide-react';
-import { collection, getDocs, limit, orderBy, query as fsQuery } from 'firebase/firestore';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
-import { db } from '../../lib/firebase.ts';
-import { sendMessage as fsSendMessage, stableNumericId, type FsMessage } from '../../lib/firestore/index.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
+import {
+  listMessages,
+  sendMessage as sbSendMessage,
+  stableNumericId,
+  subscribeCompanyTable,
+  type SbMessage,
+} from '../../lib/supabase/index.ts';
 import type { Communication, Company } from '../../types.ts';
 import {
   FieldLabel,
@@ -28,33 +32,28 @@ export function CommunicationsView({ company, refreshKey }: { company: Company; 
   const [content, setContent] = useState('');
 
   const [error, setError] = useState<string | null>(null);
-  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+  const sbCompanyId = company.supabaseId;
 
   const load = async () => {
     setLoading(true);
     setError(null);
     try {
-      if (fsCompanyId) {
-        const snap = await getDocs(
-          fsQuery(collection(db, 'companies', fsCompanyId, 'messages'), orderBy('createdAt', 'desc'), limit(50)),
-        );
+      if (sbCompanyId) {
+        const msgs = await listMessages(sbCompanyId, 60);
         setItems(
-          snap.docs.map((d) => {
-            const m = d.data() as FsMessage;
-            return {
-              id: stableNumericId(m.id),
-              companyId: company.id,
-              senderAgentId: null,
-              senderName: m.senderName,
-              receiverLabel: m.receiverLabel,
-              messageType: m.messageType,
-              priority: m.priority,
-              content: m.content,
-              responseStatus: 'completed',
-              hopCount: 1,
-              createdAt: new Date().toISOString(),
-            };
-          }),
+          msgs.map((m) => ({
+            id: stableNumericId(m.id),
+            companyId: company.id,
+            senderAgentId: null,
+            senderName: m.senderName,
+            receiverLabel: m.receiverLabel,
+            messageType: m.messageType,
+            priority: m.priority,
+            content: m.content,
+            responseStatus: 'completed',
+            hopCount: 1,
+            createdAt: m.createdAt || new Date().toISOString(),
+          })),
         );
         return;
       }
@@ -63,7 +62,7 @@ export function CommunicationsView({ company, refreshKey }: { company: Company; 
       );
       setItems(json.communications ?? []);
     } catch (err) {
-      if (!shouldFallbackToFirestoreClient(err)) {
+      if (!shouldFallbackToSupabaseClient(err)) {
         setError(err instanceof Error ? err.message : 'Unable to load communications.');
       }
     } finally {
@@ -73,19 +72,24 @@ export function CommunicationsView({ company, refreshKey }: { company: Company; 
 
   useEffect(() => {
     void load();
-  }, [company.id, fsCompanyId, refreshKey]);
+  }, [company.id, sbCompanyId, refreshKey]);
+
+  useEffect(() => {
+    if (!sbCompanyId) return;
+    return subscribeCompanyTable(sbCompanyId, 'messages', () => void load());
+  }, [sbCompanyId]);
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     try {
-      if (fsCompanyId) {
-        await fsSendMessage(fsCompanyId, {
+      if (sbCompanyId) {
+        await sbSendMessage(sbCompanyId, {
           channel: 'executive',
           senderName: 'Founder',
           receiverLabel,
-          messageType: messageType === 'escalation' ? 'directive' : 'directive',
-          priority: priority as FsMessage['priority'],
+          messageType: 'directive',
+          priority: priority as SbMessage['priority'],
           content,
         });
         setModalOpen(false);

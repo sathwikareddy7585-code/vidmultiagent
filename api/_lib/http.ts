@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'http';
-import { initializeApp, getApps, getApp, type App } from 'firebase-admin/app';
-import { getAuth, type Auth, type DecodedIdToken } from 'firebase-admin/auth';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { ZodType } from 'zod';
-import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
 import { resolveGeminiModel } from './model.js';
 
 export interface ServerlessRequest extends IncomingMessage {
@@ -27,6 +25,16 @@ export interface ApiEnvelope<T = unknown> {
   [key: string]: unknown;
 }
 
+export interface VerifiedUser {
+  uid: string;
+  email: string | null;
+  name: string | null;
+  isAnonymous: boolean;
+  email_verified: boolean;
+  auth_time: number;
+  role: string;
+}
+
 export class HttpError extends Error {
   readonly statusCode: number;
   readonly code: string;
@@ -39,18 +47,308 @@ export class HttpError extends Error {
   }
 }
 
-const projectId = process.env['FIREBASE_PROJECT_ID']?.trim() || firebaseConfig.projectId;
-const firestoreDatabaseId =
-  process.env['VITE_FIREBASE_FIRESTORE_DATABASE_ID']?.trim() || firebaseConfig.firestoreDatabaseId;
+function stripQuotes(raw: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
 
-let cachedAdminApp: App | null = null;
-let cachedAdminAuth: Auth | null = null;
+function readSupabaseUrl(): string {
+  return stripQuotes(
+    process.env['VITE_SUPABASE_URL'] ||
+      process.env['SUPABASE_URL'] ||
+      process.env['NEXT_PUBLIC_SUPABASE_URL'] ||
+      '',
+  );
+}
 
-function getAdminAuth(): Auth {
-  if (cachedAdminAuth) return cachedAdminAuth;
-  cachedAdminApp = getApps().length ? getApp() : initializeApp({ projectId });
-  cachedAdminAuth = getAuth(cachedAdminApp);
-  return cachedAdminAuth;
+function readSupabasePublishableKey(): string {
+  return stripQuotes(
+    process.env['VITE_SUPABASE_PUBLISHABLE_KEY'] ||
+      process.env['VITE_SUPABASE_ANON_KEY'] ||
+      process.env['SUPABASE_PUBLISHABLE_KEY'] ||
+      process.env['SUPABASE_ANON_KEY'] ||
+      process.env['NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY'] ||
+      process.env['NEXT_PUBLIC_SUPABASE_ANON_KEY'] ||
+      '',
+  );
+}
+
+function readSupabaseServiceRoleKey(): string {
+  return stripQuotes(
+    process.env['SUPABASE_SERVICE_ROLE_KEY'] ||
+      process.env['SUPABASE_SERVICE_ROLE'] ||
+      '',
+  );
+}
+
+function isPlaceholderValue(value: string): boolean {
+  if (!value) return true;
+  const lower = value.toLowerCase();
+  return (
+    lower.includes('your_project_ref') ||
+    lower.includes('your_supabase_') ||
+    lower.includes('your-project') ||
+    lower.includes('your-anon-key') ||
+    lower.includes('your-publishable-key') ||
+    lower.includes('example.supabase.co') ||
+    lower === 'undefined' ||
+    lower === 'null'
+  );
+}
+
+function decodeJwtRole(token: string): string | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf8')) as { role?: unknown };
+    return typeof payload.role === 'string' ? payload.role : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface PublicSupabaseConfigIssue {
+  field: 'url' | 'key';
+  code: 'MISSING' | 'PLACEHOLDER' | 'MALFORMED_URL' | 'SECRET_KEY_BLOCKED' | 'INVALID_KEY';
+  envVar: string;
+  message: string;
+}
+
+export interface PublicSupabaseConfig {
+  configured: boolean;
+  url: string;
+  publishableKey: string;
+  projectRef: string;
+  missingVars: string[];
+  issues: PublicSupabaseConfigIssue[];
+}
+
+/**
+ * Returns ONLY public browser-safe Supabase settings (project URL + publishable/anon key).
+ * Never returns SUPABASE_SERVICE_ROLE_KEY, SUPABASE_SERVICE_ROLE, GEMINI_API_KEY, or WORKER_CRON_SECRET.
+ */
+export function getPublicSupabaseConfig(): PublicSupabaseConfig {
+  const rawUrl = readSupabaseUrl();
+  const rawKey = readSupabasePublishableKey();
+  const issues: PublicSupabaseConfigIssue[] = [];
+  const missingVars: string[] = [];
+
+  let safeUrl = '';
+  let safeKey = '';
+
+  if (!rawUrl) {
+    missingVars.push('VITE_SUPABASE_URL');
+    issues.push({
+      field: 'url',
+      code: 'MISSING',
+      envVar: 'VITE_SUPABASE_URL',
+      message: 'VITE_SUPABASE_URL (or SUPABASE_URL) is not set in the server or build environment.',
+    });
+  } else if (isPlaceholderValue(rawUrl)) {
+    missingVars.push('VITE_SUPABASE_URL');
+    issues.push({
+      field: 'url',
+      code: 'PLACEHOLDER',
+      envVar: 'VITE_SUPABASE_URL',
+      message: 'VITE_SUPABASE_URL still contains a placeholder example value instead of your real Supabase Project URL.',
+    });
+  } else {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error('Protocol must be https://');
+      }
+      if (parsed.hostname === 'supabase.com' && parsed.pathname.includes('/dashboard')) {
+        issues.push({
+          field: 'url',
+          code: 'MALFORMED_URL',
+          envVar: 'VITE_SUPABASE_URL',
+          message:
+            'VITE_SUPABASE_URL points to the Supabase Dashboard web page instead of the Project API URL (expected https://<project-ref>.supabase.co).',
+        });
+      } else {
+        // Normalize trailing slash and strip accidental /rest/v1 or /auth/v1 suffix
+        safeUrl = `${parsed.protocol}//${parsed.host}`;
+      }
+    } catch {
+      issues.push({
+        field: 'url',
+        code: 'MALFORMED_URL',
+        envVar: 'VITE_SUPABASE_URL',
+        message: 'VITE_SUPABASE_URL is not a valid URL. Expected format: https://<project-ref>.supabase.co',
+      });
+    }
+  }
+
+  if (!rawKey) {
+    missingVars.push('VITE_SUPABASE_PUBLISHABLE_KEY');
+    issues.push({
+      field: 'key',
+      code: 'MISSING',
+      envVar: 'VITE_SUPABASE_PUBLISHABLE_KEY',
+      message: 'VITE_SUPABASE_PUBLISHABLE_KEY (or VITE_SUPABASE_ANON_KEY) is not set in the server or build environment.',
+    });
+  } else if (isPlaceholderValue(rawKey)) {
+    missingVars.push('VITE_SUPABASE_PUBLISHABLE_KEY');
+    issues.push({
+      field: 'key',
+      code: 'PLACEHOLDER',
+      envVar: 'VITE_SUPABASE_PUBLISHABLE_KEY',
+      message: 'VITE_SUPABASE_PUBLISHABLE_KEY still contains a placeholder value.',
+    });
+  } else {
+    const jwtRole = decodeJwtRole(rawKey);
+    if (rawKey.startsWith('sb_secret_') || jwtRole === 'service_role') {
+      issues.push({
+        field: 'key',
+        code: 'SECRET_KEY_BLOCKED',
+        envVar: 'VITE_SUPABASE_PUBLISHABLE_KEY',
+        message:
+          'Refused to expose a Supabase secret / service_role key to the browser. Use the public Publishable (sb_publishable_...) or anon key instead.',
+      });
+    } else if (/\s/.test(rawKey) || rawKey.length < 20) {
+      issues.push({
+        field: 'key',
+        code: 'INVALID_KEY',
+        envVar: 'VITE_SUPABASE_PUBLISHABLE_KEY',
+        message: 'VITE_SUPABASE_PUBLISHABLE_KEY appears truncated or contains invalid whitespace.',
+      });
+    } else {
+      safeKey = rawKey;
+    }
+  }
+
+  const configured = Boolean(safeUrl && safeKey && issues.length === 0);
+  return {
+    configured,
+    url: configured ? safeUrl : '',
+    publishableKey: configured ? safeKey : '',
+    projectRef: safeUrl ? extractProjectRef(safeUrl) : 'unconfigured',
+    missingVars,
+    issues,
+  };
+}
+
+function extractProjectRef(url: string): string {
+  if (!url) return '';
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname.split('.')[0] || '';
+  } catch {
+    return '';
+  }
+}
+
+let cachedAuthClient: { key: string; client: SupabaseClient } | null = null;
+let cachedServiceClient: { key: string; client: SupabaseClient } | null = null;
+
+export function getSupabaseAuthClient(): SupabaseClient {
+  const pub = getPublicSupabaseConfig();
+  const url = pub.url || readSupabaseUrl();
+  const key = pub.publishableKey || readSupabaseServiceRoleKey();
+  if (!url || !key) {
+    throw new HttpError(
+      503,
+      'SUPABASE_NOT_CONFIGURED',
+      'Supabase server environment variables (SUPABASE_URL / VITE_SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY / VITE_SUPABASE_PUBLISHABLE_KEY) are not configured.',
+    );
+  }
+  const cacheKey = `${url}::${key.slice(0, 12)}`;
+  if (cachedAuthClient && cachedAuthClient.key === cacheKey) {
+    return cachedAuthClient.client;
+  }
+  const client = createClient(url, key, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  });
+  cachedAuthClient = { key: cacheKey, client };
+  return client;
+}
+
+export function getSupabaseServiceClient(): SupabaseClient | null {
+  const pub = getPublicSupabaseConfig();
+  const url = pub.url || readSupabaseUrl();
+  const serviceKey = readSupabaseServiceRoleKey();
+  if (!url || !serviceKey) return null;
+  const cacheKey = `${url}::${serviceKey.slice(0, 12)}`;
+  if (cachedServiceClient && cachedServiceClient.key === cacheKey) {
+    return cachedServiceClient.client;
+  }
+  const client = createClient(url, serviceKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  });
+  cachedServiceClient = { key: cacheKey, client };
+  return client;
+}
+
+export function isSupabaseEnvConfigured(): boolean {
+  const pub = getPublicSupabaseConfig();
+  return pub.configured || Boolean(readSupabaseUrl() && readSupabaseServiceRoleKey());
+}
+
+export function isServiceRoleConfigured(): boolean {
+  return Boolean(readSupabaseUrl() && readSupabaseServiceRoleKey());
+}
+
+export function getPublicMeta() {
+  const pub = getPublicSupabaseConfig();
+  return {
+    supabaseConfigured: isSupabaseEnvConfigured(),
+    supabaseProjectRef: pub.projectRef !== 'unconfigured' ? pub.projectRef : extractProjectRef(readSupabaseUrl()),
+    serviceRoleConfigured: isServiceRoleConfigured(),
+    aiConfigured: Boolean(process.env['GEMINI_API_KEY']?.trim()),
+    aiModel: resolveGeminiModel(),
+  };
+}
+
+export async function verifySupabaseAccessToken(token: string): Promise<VerifiedUser> {
+  const client = getSupabaseAuthClient();
+  const { data, error } = await client.auth.getUser(token);
+  if (error || !data?.user) {
+    throw new HttpError(401, 'AUTH_INVALID_TOKEN', 'Invalid or expired authentication session.');
+  }
+  const user = data.user;
+  const meta = (user.user_metadata ?? {}) as Record<string, unknown>;
+  const displayName =
+    typeof meta['full_name'] === 'string' && meta['full_name'].trim()
+      ? meta['full_name'].trim()
+      : typeof meta['name'] === 'string' && meta['name'].trim()
+        ? meta['name'].trim()
+        : null;
+  const isAnonymous = Boolean((user as { is_anonymous?: boolean }).is_anonymous);
+  const authTime = user.last_sign_in_at ? Math.floor(new Date(user.last_sign_in_at).getTime() / 1000) : Math.floor(Date.now() / 1000);
+
+  return {
+    uid: user.id,
+    email: user.email ?? null,
+    name: displayName,
+    isAnonymous,
+    email_verified: Boolean(user.email_confirmed_at),
+    auth_time: Number.isFinite(authTime) ? authTime : 0,
+    role: 'founder',
+  };
+}
+
+export function safeEqualSecret(expected: string, provided: string): boolean {
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(provided, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
 }
 
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -65,15 +363,6 @@ export function getRequestId(req: ServerlessRequest): string {
       : `req_${randomUUID()}`;
   req.__requestId = id;
   return id;
-}
-
-export function getPublicMeta() {
-  return {
-    projectId,
-    firestoreDatabaseId,
-    aiConfigured: Boolean(process.env['GEMINI_API_KEY']?.trim()),
-    aiModel: resolveGeminiModel(),
-  };
 }
 
 export function logEvent(level: 'info' | 'warn' | 'error', event: string, meta: Record<string, unknown> = {}) {
@@ -246,7 +535,7 @@ export async function readJsonBody(req: ServerlessRequest, maxBytes = 256_000): 
 export async function verifyBearerToken(
   req: ServerlessRequest,
   res: ServerlessResponse,
-): Promise<DecodedIdToken | null> {
+): Promise<VerifiedUser | null> {
   const authHeader = req.headers?.['authorization'];
   const headerStr = Array.isArray(authHeader) ? authHeader[0] : authHeader;
   if (!headerStr || !headerStr.startsWith('Bearer ')) {
@@ -258,21 +547,18 @@ export async function verifyBearerToken(
     sendError(req, res, 401, 'AUTH_TOKEN_MISSING', 'Authentication token missing.');
     return null;
   }
-  let adminAuth: Auth;
-  try {
-    adminAuth = getAdminAuth();
-  } catch (initErr) {
-    logEvent('error', 'firebase_admin_init_failed', {
-      requestId: getRequestId(req),
-      message: initErr instanceof Error ? initErr.message : String(initErr),
-    });
-    sendError(req, res, 500, 'AUTH_INIT_FAILED', 'Server authentication verifier failed to initialize.');
-    return null;
-  }
 
   try {
-    return await adminAuth.verifyIdToken(token);
-  } catch {
+    return await verifySupabaseAccessToken(token);
+  } catch (err) {
+    if (err instanceof HttpError) {
+      logEvent(err.statusCode >= 500 ? 'error' : 'warn', 'auth_verification_failed', {
+        requestId: getRequestId(req),
+        code: err.code,
+      });
+      sendError(req, res, err.statusCode, err.code, err.message);
+      return null;
+    }
     logEvent('warn', 'auth_token_verification_failed', { requestId: getRequestId(req) });
     sendError(req, res, 401, 'AUTH_INVALID_TOKEN', 'Invalid or expired authentication session.');
     return null;

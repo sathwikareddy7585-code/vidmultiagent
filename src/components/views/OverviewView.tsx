@@ -8,21 +8,21 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { collection, getDocs, limit, query, where } from 'firebase/firestore';
 import { Check, Pause, Play, Sparkles, X } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
-import { db } from '../../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
 import {
   decideApprovalTransaction,
   listAgents,
+  listApprovals,
+  listAuditLogs,
   listDepartments,
   listProjects,
+  listTasks,
   setCompanyWorkflowStatus,
   stableNumericId,
+  subscribeCompanyTable,
   updateCompanyProfile,
-  type FsApproval,
-  type FsAuditLog,
-} from '../../lib/firestore/index.ts';
+} from '../../lib/supabase/index.ts';
 import type { ActivityLog, Approval, Company, OverviewData, ViewKey } from '../../types.ts';
 import {
   LoadingRows,
@@ -33,19 +33,11 @@ import {
   StatusText,
 } from '../ui.tsx';
 
-function getFirestoreCompanyId(company: Company): string | null {
-  const cid = (company as Company & { firestoreId?: string }).firestoreId;
-  return typeof cid === 'string' && cid.trim() ? cid.trim() : null;
+function getSupabaseCompanyId(company: Company): string | null {
+  return typeof company.supabaseId === 'string' && company.supabaseId.trim() ? company.supabaseId.trim() : null;
 }
 
 function toIso(ts: unknown): string {
-  if (ts && typeof ts === 'object' && 'toDate' in ts && typeof (ts as { toDate?: unknown }).toDate === 'function') {
-    try {
-      return (ts as { toDate: () => Date }).toDate().toISOString();
-    } catch {
-      return new Date().toISOString();
-    }
-  }
   return typeof ts === 'string' && ts ? ts : new Date().toISOString();
 }
 
@@ -68,20 +60,20 @@ export function OverviewView({
   const [ceoMessage, setCeoMessage] = useState<string | null>(null);
   const [approvalIdMap, setApprovalIdMap] = useState<Record<number, string>>({});
 
-  const loadFromFirestore = async (fsCompanyId: string): Promise<OverviewData> => {
-    const [depts, agents, projects, approvalsSnap, auditSnap] = await Promise.all([
-      listDepartments(fsCompanyId, 50),
-      listAgents(fsCompanyId, 100),
-      listProjects(fsCompanyId, 50),
-      getDocs(query(collection(db, `companies/${fsCompanyId}/approvals`), where('status', '==', 'pending'), limit(20))),
-      getDocs(query(collection(db, `companies/${fsCompanyId}/audit_logs`), limit(15))),
+  const loadFromSupabase = async (sbCompanyId: string): Promise<OverviewData> => {
+    const [depts, agents, projects, tasks, approvals, audits] = await Promise.all([
+      listDepartments(sbCompanyId, 50),
+      listAgents(sbCompanyId, 100),
+      listProjects(sbCompanyId, 50),
+      listTasks(sbCompanyId, 100),
+      listApprovals(sbCompanyId, 30),
+      listAuditLogs(sbCompanyId, 15),
     ]);
 
-    const approvals = approvalsSnap.docs.map((d) => d.data() as FsApproval);
-    const audits = auditSnap.docs.map((d) => d.data() as FsAuditLog);
+    const pendingApprovals = approvals.filter((a) => a.status === 'pending');
     const nextMap: Record<number, string> = {};
 
-    const mappedApprovals: Approval[] = approvals.map((a) => {
+    const mappedApprovals: Approval[] = pendingApprovals.map((a) => {
       const nid = stableNumericId(a.id);
       nextMap[nid] = a.id;
       return {
@@ -116,10 +108,13 @@ export function OverviewView({
       name: d.name,
       code: d.code,
       agentCount: agents.filter((a) => a.departmentId === d.id).length,
-      totalTasks: 0,
-      completedTasks: 0,
+      totalTasks: tasks.filter((t) => t.departmentId === d.id).length,
+      completedTasks: tasks.filter((t) => t.departmentId === d.id && t.status === 'completed').length,
       budgetAllocated: Number(d.budgetAllocated) || 0,
     }));
+
+    const completedTasks = tasks.filter((t) => t.status === 'completed').length;
+    const openTasks = tasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled').length;
 
     return {
       company,
@@ -128,8 +123,8 @@ export function OverviewView({
         activeAgents: agents.filter((a) => a.status === 'active').length,
         departments: depts.length,
         activeProjects: projects.filter((p) => p.status === 'active' || p.status === 'planned').length,
-        pendingTasks: 0,
-        completedTasks: 0,
+        pendingTasks: openTasks,
+        completedTasks,
         activeMeetings: 0,
         pendingApprovals: mappedApprovals.length,
         totalPipelineValue: 0,
@@ -146,22 +141,22 @@ export function OverviewView({
     setLoading(true);
     setError(null);
     try {
-      const fsCompanyId = getFirestoreCompanyId(company);
-      if (fsCompanyId) {
-        const fsOverview = await loadFromFirestore(fsCompanyId);
-        setData(fsOverview);
+      const sbCompanyId = getSupabaseCompanyId(company);
+      if (sbCompanyId) {
+        const sbOverview = await loadFromSupabase(sbCompanyId);
+        setData(sbOverview);
         return;
       }
       const res = await apiJsonRequest<OverviewData>(`/api/companies/${company.id}/overview`);
       setData(res.data);
     } catch (err) {
-      const fsCompanyId = getFirestoreCompanyId(company);
-      if (shouldFallbackToFirestoreClient(err) && fsCompanyId) {
-        const fsOverview = await loadFromFirestore(fsCompanyId).catch((fsErr) => {
-          setError(fsErr instanceof Error ? fsErr.message : 'Unable to load dashboard from Firestore.');
+      const sbCompanyId = getSupabaseCompanyId(company);
+      if (shouldFallbackToSupabaseClient(err) && sbCompanyId) {
+        const sbOverview = await loadFromSupabase(sbCompanyId).catch((sbErr) => {
+          setError(sbErr instanceof Error ? sbErr.message : 'Unable to load dashboard from Supabase.');
           return null;
         });
-        if (fsOverview) setData(fsOverview);
+        if (sbOverview) setData(sbOverview);
       } else {
         setError(err instanceof Error ? err.message : 'Unable to load dashboard');
       }
@@ -172,15 +167,28 @@ export function OverviewView({
 
   useEffect(() => {
     void load();
-  }, [company.id, refreshKey]);
+  }, [company.id, company.supabaseId, refreshKey]);
+
+  useEffect(() => {
+    const sbCompanyId = getSupabaseCompanyId(company);
+    if (!sbCompanyId) return;
+    const unsubs = [
+      subscribeCompanyTable(sbCompanyId, 'approvals', () => void load()),
+      subscribeCompanyTable(sbCompanyId, 'activity_logs', () => void load()),
+      subscribeCompanyTable(sbCompanyId, 'tasks', () => void load()),
+    ];
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [company.supabaseId]);
 
   const handleRunCeoPlan = async () => {
     setBusyCeo(true);
     setCeoMessage(null);
     setError(null);
     try {
-      const fsCompanyId = getFirestoreCompanyId(company);
-      if (fsCompanyId) {
+      const sbCompanyId = getSupabaseCompanyId(company);
+      if (sbCompanyId) {
         const planRes = await apiJsonRequest<{ output?: { strategicPlan?: string } }>('/api/ai/ceo-plan', {
           method: 'POST',
           body: JSON.stringify({
@@ -198,9 +206,9 @@ export function OverviewView({
         if (!planText) {
           throw new Error('CEO planning did not return a strategic plan.');
         }
-        await updateCompanyProfile(fsCompanyId, { ceoStrategicPlan: planText });
+        await updateCompanyProfile(sbCompanyId, { ceoStrategicPlan: planText });
         onCompanyChange({ ...company, ceoStrategicPlan: planText });
-        setCeoMessage('CEO generated and saved a fresh strategic plan to Cloud Firestore.');
+        setCeoMessage('CEO generated and saved a fresh strategic plan to Supabase.');
         await load();
         return;
       }
@@ -222,9 +230,9 @@ export function OverviewView({
     setError(null);
     try {
       const next = company.workflowStatus === 'active' ? 'paused' : 'active';
-      const fsCompanyId = getFirestoreCompanyId(company);
-      if (fsCompanyId) {
-        await setCompanyWorkflowStatus(fsCompanyId, next);
+      const sbCompanyId = getSupabaseCompanyId(company);
+      if (sbCompanyId) {
+        await setCompanyWorkflowStatus(sbCompanyId, next);
         onCompanyChange({ ...company, workflowStatus: next });
         await load();
         return;
@@ -245,11 +253,11 @@ export function OverviewView({
   const handleApproval = async (id: number, status: 'approved' | 'rejected') => {
     setError(null);
     try {
-      const fsCompanyId = getFirestoreCompanyId(company);
-      if (fsCompanyId) {
+      const sbCompanyId = getSupabaseCompanyId(company);
+      if (sbCompanyId) {
         const docId = approvalIdMap[id];
         if (!docId) throw new Error('Approval record reference not found.');
-        await decideApprovalTransaction(fsCompanyId, docId, status);
+        await decideApprovalTransaction(sbCompanyId, docId, status);
         await load();
         return;
       }
@@ -329,7 +337,7 @@ export function OverviewView({
                     Department staffing & task load
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Live counts from PostgreSQL across departments
+                    Live counts from Supabase PostgreSQL across departments
                   </p>
                 </div>
                 <button

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Search } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
-import { listAgents, listDepartments, stableNumericId, updateAgentStatus } from '../../lib/firestore/index.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
+import { listAgents, listDepartments, stableNumericId, updateAgentStatus } from '../../lib/supabase/index.ts';
 import type { Agent, Company, Department } from '../../types.ts';
 import {
   FieldLabel,
@@ -14,15 +14,14 @@ import {
   inputClassName,
 } from '../ui.tsx';
 
-function getFsId(company: Company): string | null {
-  const id = (company as Company & { firestoreId?: string }).firestoreId;
-  return typeof id === 'string' && id.trim() ? id.trim() : null;
+function getSbId(company: Company): string | null {
+  return typeof company.supabaseId === 'string' && company.supabaseId.trim() ? company.supabaseId.trim() : null;
 }
 
 export function EmployeesView({ company }: { company: Company }) {
   const [agents, setAgents] = useState<Agent[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
-  const [agentFsIdMap, setAgentFsIdMap] = useState<Record<number, string>>({});
+  const [agentSbIdMap, setAgentSbIdMap] = useState<Record<number, string>>({});
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
   const [deptFilter, setDeptFilter] = useState<string>('all');
@@ -35,11 +34,11 @@ export function EmployeesView({ company }: { company: Company }) {
   const [responsibilities, setResponsibilities] = useState('');
   const [skillsText, setSkillsText] = useState('');
 
-  const loadFromFirestore = async (fsId: string) => {
-    const [fsAgents, fsDepts] = await Promise.all([listAgents(fsId, 100), listDepartments(fsId, 50)]);
+  const loadFromSupabase = async (sbId: string) => {
+    const [sbAgents, sbDepts] = await Promise.all([listAgents(sbId, 100), listDepartments(sbId, 50)]);
     const idMap: Record<number, string> = {};
     setAgents(
-      fsAgents.map((a) => {
+      sbAgents.map((a) => {
         const nid = stableNumericId(a.id);
         idMap[nid] = a.id;
         return {
@@ -60,9 +59,9 @@ export function EmployeesView({ company }: { company: Company }) {
         };
       }),
     );
-    setAgentFsIdMap(idMap);
+    setAgentSbIdMap(idMap);
     setDepartments(
-      fsDepts.map((d) => ({
+      sbDepts.map((d) => ({
         id: stableNumericId(d.id),
         companyId: company.id,
         name: d.name,
@@ -81,10 +80,10 @@ export function EmployeesView({ company }: { company: Company }) {
 
   const load = async () => {
     setLoading(true);
-    const fsId = getFsId(company);
+    const sbId = getSbId(company);
     try {
-      if (fsId) {
-        await loadFromFirestore(fsId);
+      if (sbId) {
+        await loadFromSupabase(sbId);
         return;
       }
       const [aRes, dRes] = await Promise.all([
@@ -94,8 +93,8 @@ export function EmployeesView({ company }: { company: Company }) {
       setAgents(aRes.data.agents ?? []);
       setDepartments(dRes.data.departments ?? []);
     } catch (err) {
-      if (shouldFallbackToFirestoreClient(err) && fsId) {
-        await loadFromFirestore(fsId);
+      if (shouldFallbackToSupabaseClient(err) && sbId) {
+        await loadFromSupabase(sbId);
       }
     } finally {
       setLoading(false);
@@ -104,13 +103,13 @@ export function EmployeesView({ company }: { company: Company }) {
 
   useEffect(() => {
     void load();
-  }, [company.id]);
+  }, [company.id, company.supabaseId]);
 
   const toggleStatus = async (agent: Agent) => {
     const next = agent.status === 'inactive' ? 'active' : 'inactive';
-    const fsId = getFsId(company);
-    if (fsId && agentFsIdMap[agent.id]) {
-      await updateAgentStatus(fsId, agentFsIdMap[agent.id], next);
+    const sbId = getSbId(company);
+    if (sbId && agentSbIdMap[agent.id]) {
+      await updateAgentStatus(sbId, agentSbIdMap[agent.id], next);
       await load();
       return;
     }

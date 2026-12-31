@@ -1,24 +1,23 @@
-import type { Timestamp } from 'firebase/firestore';
+// Strongly-typed Supabase PostgreSQL domain models for AutoCompany
 
-export type FsTimestamp = Timestamp | ReturnType<typeof import('firebase/firestore').serverTimestamp>;
-
-export interface FsUserProfile {
+export interface SbUserProfile {
   uid: string;
   email: string;
   displayName: string;
   photoURL?: string;
   role: 'founder' | 'member';
   theme: 'dark' | 'light';
+  isAnonymous: boolean;
   defaultCompanyId?: string;
   activeCompanyId?: string;
   accountStatus?: 'active' | 'suspended';
   emailVerified?: boolean;
-  lastLoginAt?: FsTimestamp;
-  createdAt: FsTimestamp;
-  updatedAt: FsTimestamp;
+  lastLoginAt?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
-export interface FsCompany {
+export interface SbCompany {
   id: string;
   ownerId: string;
   name: string;
@@ -33,21 +32,11 @@ export interface FsCompany {
   workflowStatus: 'active' | 'paused';
   ceoStrategicPlan?: string;
   initialized: boolean;
-  createdAt: FsTimestamp;
-  updatedAt: FsTimestamp;
+  createdAt: string;
+  updatedAt: string;
 }
 
-export interface FsCompanyMember {
-  userId: string;
-  companyId: string;
-  displayName: string;
-  role: 'founder' | 'admin' | 'manager' | 'member' | 'viewer';
-  status: 'active' | 'revoked';
-  createdAt: FsTimestamp;
-  updatedAt: FsTimestamp;
-}
-
-export interface FsDepartment {
+export interface SbDepartment {
   id: string;
   companyId: string;
   ownerId: string;
@@ -61,11 +50,11 @@ export interface FsDepartment {
   budgetAllocated?: number;
   kpiSummary?: string;
   status: 'active' | 'paused';
-  createdAt: FsTimestamp;
-  updatedAt: FsTimestamp;
+  createdAt: string;
+  updatedAt: string;
 }
 
-export interface FsAgent {
+export interface SbAgent {
   id: string;
   companyId: string;
   ownerId: string;
@@ -80,15 +69,16 @@ export interface FsAgent {
   systemPrompt?: string;
   status: 'active' | 'inactive' | 'busy';
   currentTaskSummary?: string;
-  createdAt: FsTimestamp;
-  updatedAt: FsTimestamp;
+  createdAt: string;
+  updatedAt: string;
 }
 
-export interface FsProject {
+export interface SbProject {
   id: string;
   companyId: string;
   ownerId: string;
   departmentId?: string;
+  ownerAgentId?: string;
   name: string;
   description?: string;
   techStack?: string;
@@ -96,49 +86,74 @@ export interface FsProject {
   priority: 'low' | 'medium' | 'high' | 'critical';
   progress: number;
   currentStage?: string;
-  createdAt: FsTimestamp;
-  updatedAt: FsTimestamp;
+  targetDate?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
-export interface FsTask {
+export interface SbTask {
   id: string;
   companyId: string;
   projectId: string;
   ownerId: string;
   departmentId?: string;
   assigneeAgentId?: string;
+  reviewerAgentId?: string;
   claimedByUid?: string;
   title: string;
   description?: string;
   status: 'pending' | 'assigned' | 'in_progress' | 'under_review' | 'blocked' | 'completed' | 'rejected' | 'cancelled';
   priority: 'low' | 'medium' | 'high' | 'critical';
   dependsOnTaskIds?: string[];
+  dueDate?: string;
   resultOutput?: string;
   reviewNotes?: string;
   attemptCount: number;
-  createdAt: FsTimestamp;
-  updatedAt: FsTimestamp;
+  createdAt: string;
+  updatedAt: string;
 }
 
-export interface FsWorkflow {
+export interface SbWorkflow {
   id: string;
   companyId: string;
   projectId: string;
   ownerId: string;
   name: string;
+  mode: 'phase4' | 'chain_of_command';
   status: 'queued' | 'running' | 'paused' | 'awaiting_approval' | 'completed' | 'failed' | 'cancelled';
   currentStage?: string;
   checkpoint?: string;
   retryCount: number;
   maxRetries: number;
   leaseHolder?: string;
-  leaseExpiresAt?: FsTimestamp | null;
+  leaseExpiresAt?: string | null;
   errorMessage?: string;
-  createdAt: FsTimestamp;
-  updatedAt: FsTimestamp;
+  createdAt: string;
+  updatedAt: string;
 }
 
-export interface FsArtifact {
+export interface SbWorkflowStep {
+  id: string;
+  companyId: string;
+  projectId: string;
+  workflowId: string;
+  ownerId: string;
+  stepKey: string;
+  stepOrder: number;
+  assignedAgent?: string;
+  status: 'pending' | 'running' | 'review' | 'completed' | 'failed' | 'paused' | 'cancelled';
+  attemptCount: number;
+  checkpoint?: string;
+  outputJson?: Record<string, unknown> | null;
+  errorMessage?: string;
+  durationMs?: number;
+  leaseHolder?: string;
+  leaseExpiresAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SbArtifact {
   id: string;
   companyId: string;
   projectId: string;
@@ -151,11 +166,11 @@ export interface FsArtifact {
   sizeBytes: number;
   version: number;
   createdByName?: string;
-  createdAt: FsTimestamp;
-  updatedAt: FsTimestamp;
+  createdAt: string;
+  updatedAt: string;
 }
 
-export interface FsExecutionLog {
+export interface SbExecutionLog {
   id: string;
   companyId: string;
   projectId: string;
@@ -165,10 +180,10 @@ export interface FsExecutionLog {
   level: 'info' | 'warning' | 'error';
   message: string;
   durationMs?: number;
-  createdAt: FsTimestamp;
+  createdAt: string;
 }
 
-export interface FsTestResult {
+export interface SbTestResult {
   id: string;
   companyId: string;
   projectId: string;
@@ -179,10 +194,10 @@ export interface FsTestResult {
   passedCount: number;
   failedCount: number;
   output?: string;
-  createdAt: FsTimestamp;
+  createdAt: string;
 }
 
-export interface FsMessage {
+export interface SbMessage {
   id: string;
   companyId: string;
   ownerId: string;
@@ -193,10 +208,10 @@ export interface FsMessage {
   priority: 'low' | 'medium' | 'high' | 'critical';
   content: string;
   relatedMeetingId?: string;
-  createdAt: FsTimestamp;
+  createdAt: string;
 }
 
-export interface FsMeeting {
+export interface SbMeeting {
   id: string;
   companyId: string;
   ownerId: string;
@@ -206,24 +221,24 @@ export interface FsMeeting {
   status: 'scheduled' | 'active' | 'completed' | 'cancelled';
   summary?: string;
   agenda?: string[];
-  createdAt: FsTimestamp;
-  updatedAt: FsTimestamp;
+  createdAt: string;
+  updatedAt: string;
 }
 
-export interface FsDecision {
+export interface SbDecision {
   id: string;
   companyId: string;
   ownerId: string;
   title: string;
   rationale?: string;
   decidedByName: string;
-  decidedByUid: string;
+  decidedByUid?: string;
   category?: string;
   impact: 'low' | 'medium' | 'high' | 'critical';
-  createdAt: FsTimestamp;
+  createdAt: string;
 }
 
-export interface FsApproval {
+export interface SbApproval {
   id: string;
   companyId: string;
   ownerId: string;
@@ -238,11 +253,11 @@ export interface FsApproval {
   status: 'pending' | 'approved' | 'rejected';
   decidedByUid?: string;
   decisionNotes?: string;
-  createdAt: FsTimestamp;
-  updatedAt: FsTimestamp;
+  createdAt: string;
+  updatedAt: string;
 }
 
-export interface FsCompanyMemory {
+export interface SbCompanyMemory {
   id: string;
   companyId: string;
   ownerId: string;
@@ -251,11 +266,26 @@ export interface FsCompanyMemory {
   content: string;
   tags?: string[];
   authorName?: string;
-  createdAt: FsTimestamp;
-  updatedAt: FsTimestamp;
+  createdAt: string;
+  updatedAt: string;
 }
 
-export interface FsNotification {
+export interface SbReport {
+  id: string;
+  companyId: string;
+  ownerId: string;
+  departmentId?: string;
+  projectId?: string;
+  reportType: 'executive' | 'department' | 'board' | 'qa' | 'finance' | 'operations';
+  title: string;
+  summary?: string;
+  contentMarkdown: string;
+  authorName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SbNotification {
   id: string;
   companyId: string;
   ownerId: string;
@@ -264,28 +294,28 @@ export interface FsNotification {
   message?: string;
   severity: 'info' | 'warning' | 'error' | 'success';
   read: boolean;
-  createdAt: FsTimestamp;
-  updatedAt: FsTimestamp;
+  createdAt: string;
+  updatedAt: string;
 }
 
-export interface FsUsageRecord {
+export interface SbUsageRecord {
   id: string;
   companyId: string;
   ownerId: string;
-  category: 'ai_call' | 'firestore_write' | 'build_run' | 'export';
+  category: 'ai_call' | 'db_write' | 'build_run' | 'export';
   model?: string;
   operation: string;
   inputChars?: number;
   outputChars?: number;
   status: 'ok' | 'rate_limited' | 'failed';
-  createdAt: FsTimestamp;
+  createdAt: string;
 }
 
-export interface FsAuditLog {
+export interface SbAuditLog {
   id: string;
   companyId: string;
   ownerId: string;
-  actorUid: string;
+  actorUid?: string;
   actorName: string;
   actorType: 'founder' | 'member' | 'agent' | 'system';
   action: string;
@@ -293,22 +323,21 @@ export interface FsAuditLog {
   entityId?: string;
   details?: string;
   level: 'info' | 'warning' | 'error';
-  createdAt: FsTimestamp;
+  createdAt: string;
 }
 
-export interface FirebaseReadinessCheck {
+export interface SupabaseReadinessCheck {
   key:
     | 'config'
-    | 'auth'
-    | 'authorized_domain'
-    | 'firestore_connection'
+    | 'anonymous_auth'
+    | 'postgres_connection'
+    | 'schema_rls'
+    | 'realtime'
     | 'company_initialized'
-    | 'security_rules'
-    | 'app_check'
     | 'agents_ready'
     | 'projects_ready'
     | 'native_ai'
-    | 'native_execution'
+    | 'worker_mode'
     | 'vercel_readiness';
   label: string;
   status: 'ready' | 'limited' | 'pending' | 'unavailable';
@@ -316,12 +345,10 @@ export interface FirebaseReadinessCheck {
   detail?: string;
 }
 
-export interface FirebaseReadinessReport {
+export interface SupabaseReadinessReport {
   checkedAt: string;
-  projectId: string;
-  databaseId: string;
-  planNotice: string;
-  checks: FirebaseReadinessCheck[];
+  projectRef: string;
+  checks: SupabaseReadinessCheck[];
   counts: {
     companies: number;
     departments: number;

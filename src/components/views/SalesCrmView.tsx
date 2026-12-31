@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Mail, Plus } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
 import type { Company, SalesLead } from '../../types.ts';
 import {
   FieldLabel,
@@ -28,12 +28,12 @@ export function SalesCrmView({ company }: { company: Company }) {
   const [email, setEmail] = useState('');
   const [estimatedValue, setEstimatedValue] = useState('25000');
 
-  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+  const sbCompanyId = company.supabaseId;
 
   const load = async () => {
     setLoading(true);
     setError(null);
-    if (fsCompanyId) {
+    if (sbCompanyId) {
       setLeads([]);
       setLoading(false);
       return;
@@ -42,7 +42,7 @@ export function SalesCrmView({ company }: { company: Company }) {
       const { data: json } = await apiJsonRequest<{ leads?: SalesLead[] }>(`/api/companies/${company.id}/sales`);
       setLeads(json.leads ?? []);
     } catch (err) {
-      if (!shouldFallbackToFirestoreClient(err)) {
+      if (!shouldFallbackToSupabaseClient(err)) {
         setError(err instanceof Error ? err.message : 'Unable to load sales leads.');
       }
     } finally {
@@ -52,7 +52,7 @@ export function SalesCrmView({ company }: { company: Company }) {
 
   useEffect(() => {
     void load();
-  }, [company.id, fsCompanyId]);
+  }, [company.id, sbCompanyId]);
 
   const handleStageChange = async (leadId: number, stage: string) => {
     setError(null);
@@ -86,7 +86,7 @@ export function SalesCrmView({ company }: { company: Company }) {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (fsCompanyId) {
+    if (sbCompanyId) {
       setError('Sales CRM persistence requires the Express backend in this version.');
       return;
     }

@@ -12,10 +12,13 @@ import {
   checkRateLimit,
   classifyGeminiError,
   getPublicMeta,
+  getPublicSupabaseConfig,
   getRequestId,
+  getSupabaseServiceClient,
   logEvent,
   parseGeminiJson,
   readJsonBody,
+  safeEqualSecret,
   sanitizeUntrustedBlock,
   sendError,
   sendSuccess,
@@ -117,15 +120,37 @@ export async function handleHealth(req: ServerlessRequest, res: ServerlessRespon
   sendSuccess(req, res, 200, {
     status: 'healthy',
     runtime: 'vercel-serverless',
-    persistenceMode: 'firestore-direct',
-    firebaseProjectId: meta.projectId,
-    firestoreDatabaseId: meta.firestoreDatabaseId,
+    persistenceMode: 'supabase-direct',
+    supabaseConfigured: meta.supabaseConfigured,
+    supabaseProjectRef: meta.supabaseProjectRef,
+    serviceRoleConfigured: meta.serviceRoleConfigured,
     aiConfigured: meta.aiConfigured,
     aiModel: meta.aiModel,
     websocketsAvailable: false,
-    realtimeTransport: 'firestore_onSnapshot',
+    realtimeTransport: 'supabase_realtime',
     previewSandboxAvailable: false,
-    backgroundWorkerMode: 'active-session-checkpointed',
+    backgroundWorkerMode: meta.serviceRoleConfigured ? 'worker-rpc-ready' : 'active-session-checkpointed',
+    checkedAt: new Date().toISOString(),
+  });
+}
+
+/**
+ * Public runtime configuration endpoint so both Google AI Studio preview and
+ * Vercel production can read browser-safe Supabase settings even if environment
+ * variables were added or rotated after the Vite build.
+ * NEVER returns SUPABASE_SERVICE_ROLE_KEY, SUPABASE_SERVICE_ROLE, GEMINI_API_KEY, or WORKER_CRON_SECRET.
+ */
+export async function handlePublicSupabaseConfig(req: ServerlessRequest, res: ServerlessResponse): Promise<void> {
+  if (!allowMethod(req, res, ['GET'])) return;
+  const config = getPublicSupabaseConfig();
+  sendSuccess(req, res, 200, {
+    configured: config.configured,
+    url: config.url,
+    publishableKey: config.publishableKey,
+    projectRef: config.projectRef,
+    missingVars: config.missingVars,
+    issues: config.issues,
+    source: 'runtime-api',
     checkedAt: new Date().toISOString(),
   });
 }
@@ -138,29 +163,62 @@ export async function handleCapabilities(req: ServerlessRequest, res: Serverless
   const meta = getPublicMeta();
   sendSuccess(req, res, 200, {
     runtime: 'vercel-serverless',
-    persistenceMode: 'firestore-direct',
-    firebaseProjectId: meta.projectId,
-    firestoreDatabaseId: meta.firestoreDatabaseId,
+    persistenceMode: 'supabase-direct',
+    supabaseConfigured: meta.supabaseConfigured,
+    supabaseProjectRef: meta.supabaseProjectRef,
+    serviceRoleConfigured: meta.serviceRoleConfigured,
     aiModel: meta.aiModel,
     aiConfigured: meta.aiConfigured,
     capabilities: [
-      { key: 'firebase_auth', status: 'available', details: 'Firebase Google Sign-In with server-side ID token verification.' },
-      { key: 'firestore_db', status: 'available', details: `Cloud Firestore (${meta.firestoreDatabaseId}) with hardened security rules.` },
-      { key: 'realtime_sync', status: 'available', details: 'Firestore real-time onSnapshot listeners (no persistent WebSocket server needed).' },
+      {
+        key: 'supabase_auth',
+        status: meta.supabaseConfigured ? 'available' : 'unavailable',
+        details: meta.supabaseConfigured
+          ? 'Supabase Anonymous Auth with optional email/Google account linking and server-side JWT verification.'
+          : 'VITE_SUPABASE_URL / VITE_SUPABASE_PUBLISHABLE_KEY not configured.',
+      },
+      {
+        key: 'supabase_postgres',
+        status: meta.supabaseConfigured ? 'available' : 'unavailable',
+        details: 'Supabase PostgreSQL with normalized schema, foreign keys, indexes, and strict RLS policies scoped to auth.uid().',
+      },
+      {
+        key: 'realtime_sync',
+        status: meta.supabaseConfigured ? 'available' : 'unavailable',
+        details: 'Supabase Realtime postgres_changes subscriptions (no persistent WebSocket server required).',
+      },
       {
         key: 'gemini_inference',
         status: meta.aiConfigured ? 'available' : 'unavailable',
         details: meta.aiConfigured
           ? `Server-side GEMINI_API_KEY configured (${meta.aiModel}). Key never exposed to browser.`
-          : 'GEMINI_API_KEY is not set in server environment variables. AI Studio managed keys do not transfer automatically.',
+          : 'GEMINI_API_KEY is not set in server environment variables.',
       },
-      { key: 'chain_of_command', status: meta.aiConfigured ? 'available' : 'unavailable', details: 'Bounded 8-stage Gemini execution with Firestore checkpointing, pause, resume, and retry.' },
-      { key: 'browser_zip_export', status: 'available', details: 'Client-side ZIP generation directly from Firestore artifacts (no temp server disk).' },
-      { key: 'background_workers', status: 'limited', details: 'Active-session checkpointed step execution with pause/resume. Unattended background execution requires a separate worker host.' },
-      { key: 'nested_sandbox_preview', status: 'unavailable', details: 'Serverless functions do not run Docker, pip, FastAPI, or arbitrary generated code. Export ZIP to run locally.' },
+      {
+        key: 'chain_of_command',
+        status: meta.aiConfigured ? 'available' : 'unavailable',
+        details: 'Bounded 8-stage Gemini execution with PostgreSQL checkpointing, pause, resume, and retry.',
+      },
+      {
+        key: 'browser_zip_export',
+        status: 'available',
+        details: 'Client-side ZIP generation directly from PostgreSQL artifacts (no temp server disk).',
+      },
+      {
+        key: 'background_workers',
+        status: meta.serviceRoleConfigured ? 'available' : 'limited',
+        details: meta.serviceRoleConfigured
+          ? 'Persistent worker RPC (claim_next_workflow_step) available via /worker/worker.ts or POST /api/worker/tick.'
+          : 'Active-session checkpointed execution active. Add SUPABASE_SERVICE_ROLE_KEY + deploy /worker/worker.ts for unattended execution.',
+      },
+      {
+        key: 'nested_sandbox_preview',
+        status: 'unavailable',
+        details: 'Serverless functions do not run Docker, pip, FastAPI, or arbitrary generated code. Export ZIP to run locally.',
+      },
     ],
     limitations: [
-      'Unattended background workers do not run after the browser closes on serverless hosting; checkpoints persist in Firestore for instant resume.',
+      'Unattended background workers require deploying worker/worker.ts (or scheduling POST /api/worker/tick) with SUPABASE_SERVICE_ROLE_KEY.',
       'Generated full-stack apps require local execution or independent deployment after ZIP export.',
       'Server-side GEMINI_API_KEY must be added manually in Vercel Project Settings → Environment Variables.',
     ],
@@ -175,7 +233,7 @@ export async function handleAuthMe(req: ServerlessRequest, res: ServerlessRespon
 
   sendSuccess(req, res, 200, {
     runtime: 'vercel-serverless',
-    persistenceMode: 'firestore-direct',
+    persistenceMode: 'supabase-direct',
     user: {
       id: 0,
       uid: decoded.uid,
@@ -183,8 +241,11 @@ export async function handleAuthMe(req: ServerlessRequest, res: ServerlessRespon
       displayName:
         typeof decoded.name === 'string' && decoded.name.trim()
           ? decoded.name.trim()
-          : (decoded.email ?? 'Founder').split('@')[0],
+          : decoded.isAnonymous
+            ? 'Guest Founder'
+            : (decoded.email ?? 'Founder').split('@')[0],
       emailVerified: Boolean(decoded.email_verified),
+      isAnonymous: decoded.isAnonymous,
       role: 'founder',
     },
   });
@@ -198,6 +259,7 @@ export async function handleAuthVerify(req: ServerlessRequest, res: ServerlessRe
   sendSuccess(req, res, 200, {
     uid: user.uid,
     email: user.email ?? null,
+    isAnonymous: user.isAnonymous,
     emailVerified: Boolean(user.email_verified),
     name: typeof user.name === 'string' ? user.name : null,
     authTime: user.auth_time,
@@ -416,7 +478,7 @@ export async function handleWorkflowStart(req: ServerlessRequest, res: Serverles
     steps,
     nextStep: steps[0],
     aiConfigured: meta.aiConfigured,
-    persistenceMode: 'firestore-direct',
+    persistenceMode: 'supabase-direct',
   });
 }
 
@@ -457,6 +519,79 @@ export async function handleWorkflowResume(req: ServerlessRequest, res: Serverle
   });
 }
 
+/**
+ * Optional cron-driven worker tick for unattended background execution.
+ * Protected by WORKER_CRON_SECRET when set, and requires SUPABASE_SERVICE_ROLE_KEY.
+ */
+export async function handleWorkerTick(req: ServerlessRequest, res: ServerlessResponse): Promise<void> {
+  if (!allowMethod(req, res, ['POST'])) return;
+
+  const cronSecret = process.env['WORKER_CRON_SECRET']?.trim() || '';
+  if (!cronSecret) {
+    sendError(
+      req,
+      res,
+      503,
+      'WORKER_SECRET_NOT_CONFIGURED',
+      'WORKER_CRON_SECRET must be set on the server to enable scheduled worker ticks.',
+    );
+    return;
+  }
+  const authHeader = req.headers?.['authorization'];
+  const headerStr = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+  const token = headerStr?.startsWith('Bearer ') ? headerStr.slice('Bearer '.length).trim() : '';
+  if (!token || !safeEqualSecret(cronSecret, token)) {
+    sendError(req, res, 401, 'WORKER_UNAUTHORIZED', 'Invalid worker authorization secret.');
+    return;
+  }
+
+  const serviceClient = getSupabaseServiceClient();
+  if (!serviceClient) {
+    sendError(
+      req,
+      res,
+      503,
+      'SERVICE_ROLE_MISSING',
+      'SUPABASE_SERVICE_ROLE_KEY is required for unattended worker queue processing.',
+    );
+    return;
+  }
+
+  try {
+    const workerId = `serverless-${getRequestId(req).slice(0, 16)}`;
+    const { data, error } = await serviceClient.rpc('claim_next_workflow_step', {
+      p_worker_id: workerId,
+      p_lease_seconds: 120,
+    });
+    if (error) {
+      logEvent('error', 'worker_claim_failed', { requestId: getRequestId(req), code: error.code });
+      sendError(req, res, 500, 'WORKER_RPC_FAILED', 'Failed to claim next queued workflow step.');
+      return;
+    }
+
+    const claimed = Array.isArray(data) ? data[0] : data;
+    if (!claimed) {
+      sendSuccess(req, res, 200, { processed: false, reason: 'queue_empty' });
+      return;
+    }
+
+    sendSuccess(req, res, 200, {
+      processed: true,
+      claimedStep: {
+        workflowId: claimed.workflow_id ?? claimed.id ?? null,
+        companyId: claimed.company_id ?? null,
+        stepKey: claimed.step_key ?? claimed.current_stage ?? null,
+      },
+    });
+  } catch (err) {
+    logEvent('error', 'worker_tick_error', {
+      requestId: getRequestId(req),
+      message: err instanceof Error ? err.message : String(err),
+    });
+    sendError(req, res, 500, 'WORKER_TICK_FAILED', 'Unexpected worker tick failure.');
+  }
+}
+
 export async function handleCompaniesRoot(req: ServerlessRequest, res: ServerlessResponse): Promise<void> {
   if (!allowMethod(req, res, ['GET', 'POST'])) return;
   const user = await verifyBearerToken(req, res);
@@ -486,12 +621,12 @@ export async function handleCompaniesRoot(req: ServerlessRequest, res: Serverles
     req,
     res,
     501,
-    'FIRESTORE_CLIENT_MODE',
-    'Serverless deployment uses authenticated Cloud Firestore client writes under security rules (no Admin IAM/PostgreSQL required on Spark tier).',
+    'SUPABASE_CLIENT_MODE',
+    'Serverless deployment uses authenticated Supabase client persistence enforced by PostgreSQL Row Level Security.',
     {
-      persistenceMode: 'firestore-direct',
-      firebaseProjectId: meta.projectId,
-      firestoreDatabaseId: meta.firestoreDatabaseId,
+      persistenceMode: 'supabase-direct',
+      supabaseConfigured: meta.supabaseConfigured,
+      supabaseProjectRef: meta.supabaseProjectRef,
     },
   );
 }
@@ -513,17 +648,17 @@ export async function handleCompanySubresource(
     req,
     res,
     501,
-    'FIRESTORE_CLIENT_MODE',
+    'SUPABASE_CLIENT_MODE',
     subresource
-      ? `Access companies/${companyId}/${subresource} directly via the authenticated Cloud Firestore SDK under security rules.`
-      : `Access company "${companyId}" directly via the authenticated Cloud Firestore SDK under security rules.`,
+      ? `Access company "${companyId}" ${subresource} directly via the authenticated Supabase client under PostgreSQL RLS.`
+      : `Access company "${companyId}" directly via the authenticated Supabase client under PostgreSQL RLS.`,
     {
-      persistenceMode: 'firestore-direct',
+      persistenceMode: 'supabase-direct',
       companyId,
       subresource: subresource ?? 'root',
       method,
-      firebaseProjectId: meta.projectId,
-      firestoreDatabaseId: meta.firestoreDatabaseId,
+      supabaseConfigured: meta.supabaseConfigured,
+      supabaseProjectRef: meta.supabaseProjectRef,
     },
   );
 }
@@ -552,12 +687,12 @@ export async function handleProjectsRoot(req: ServerlessRequest, res: Serverless
     req,
     res,
     501,
-    'FIRESTORE_CLIENT_MODE',
-    'Create project documents via the authenticated Firestore SDK under companies/{companyId}/projects.',
+    'SUPABASE_CLIENT_MODE',
+    'Create project records via the authenticated Supabase client under PostgreSQL RLS.',
     {
-      persistenceMode: 'firestore-direct',
-      firebaseProjectId: meta.projectId,
-      firestoreDatabaseId: meta.firestoreDatabaseId,
+      persistenceMode: 'supabase-direct',
+      supabaseConfigured: meta.supabaseConfigured,
+      supabaseProjectRef: meta.supabaseProjectRef,
     },
   );
 }
@@ -586,12 +721,12 @@ export async function handleTasksRoot(req: ServerlessRequest, res: ServerlessRes
     req,
     res,
     501,
-    'FIRESTORE_CLIENT_MODE',
-    'Create task documents via the authenticated Firestore SDK under companies/{companyId}/projects/{projectId}/tasks.',
+    'SUPABASE_CLIENT_MODE',
+    'Create task records via the authenticated Supabase client under PostgreSQL RLS.',
     {
-      persistenceMode: 'firestore-direct',
-      firebaseProjectId: meta.projectId,
-      firestoreDatabaseId: meta.firestoreDatabaseId,
+      persistenceMode: 'supabase-direct',
+      supabaseConfigured: meta.supabaseConfigured,
+      supabaseProjectRef: meta.supabaseProjectRef,
     },
   );
 }
@@ -605,6 +740,9 @@ export async function routeApiRequest(req: ServerlessRequest, res: ServerlessRes
       case '/api':
       case '/api/health':
         await handleHealth(req, res);
+        return;
+      case '/api/config/supabase':
+        await handlePublicSupabaseConfig(req, res);
         return;
       case '/api/capabilities':
         await handleCapabilities(req, res);
@@ -633,6 +771,9 @@ export async function routeApiRequest(req: ServerlessRequest, res: ServerlessRes
         return;
       case '/api/workflows/resume':
         await handleWorkflowResume(req, res);
+        return;
+      case '/api/worker/tick':
+        await handleWorkerTick(req, res);
         return;
       case '/api/companies':
         await handleCompaniesRoot(req, res);

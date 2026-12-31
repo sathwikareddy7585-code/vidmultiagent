@@ -126,7 +126,7 @@ const MANDATORY_CHAIN: Array<{
     agentId: 'agent_db',
     agentName: 'Sofia Alvarez (Database Engineer)',
     reportingManager: 'Dr. Vikram Rao (CTO)',
-    title: 'Schema Modeling, Firestore Security & Data Validation',
+    title: 'Schema Modeling, Supabase RLS & Data Validation',
     dependsOn: ['cto'],
   },
   {
@@ -595,7 +595,7 @@ async function executePhase4Pipeline(state: Phase4RunState, companyPolicies: str
 
   // ---- STAGE 2: Database Engineer + Frontend Developer (Consolidated Call 2/4) ----
   transitionTask(state, 'database_engineer', 'READY', 'CTO dependency satisfied');
-  transitionTask(state, 'database_engineer', 'RUNNING', 'Designing Firestore/SQL schema & security rules');
+  transitionTask(state, 'database_engineer', 'RUNNING', 'Designing Supabase PostgreSQL schema & RLS policies');
   transitionTask(state, 'frontend_developer', 'READY', 'Preparing responsive UI generation');
 
   let buildBundle: BuildBundle;
@@ -611,7 +611,7 @@ async function executePhase4Pipeline(state: Phase4RunState, companyPolicies: str
       architectureSummary: plan.architectureMarkdown,
       assignedTask: {
         title: 'Generate Complete Working Source Code Artifacts',
-        deliverable: 'database/schema.sql, firestore.rules, backend/store.mjs, frontend/src/App.tsx, tests/store.test.mjs',
+        deliverable: 'database/schema.sql, database/rls_policies.sql, backend/store.mjs, frontend/src/App.tsx, tests/store.test.mjs',
       },
       companyPolicies,
       maxChars: state.limits.maxContextChars,
@@ -623,7 +623,7 @@ async function executePhase4Pipeline(state: Phase4RunState, companyPolicies: str
       eventType: 'stage',
       agentName: 'Sofia Alvarez & Chloe Bennett',
       stageKey: 'database_engineer',
-      summary: `Model inference started (Call ${state.modelCallsUsed}/${state.limits.maxModelCalls}): Generating schema, Firebase rules, backend store, UI & unit tests.`,
+      summary: `Model inference started (Call ${state.modelCallsUsed}/${state.limits.maxModelCalls}): Generating schema, RLS policies, backend store, UI & unit tests.`,
     });
 
     const out = await generateStructuredJSON<BuildBundle>({
@@ -633,19 +633,19 @@ async function executePhase4Pipeline(state: Phase4RunState, companyPolicies: str
       systemInstruction: [
         'You are the AutoCompany Engineering Team: Sofia Alvarez (Database Engineer) and Chloe Bennett (Frontend Developer).',
         'Generate COMPLETE, syntactically valid, clean, secure source code files for the requested product.',
-        'Security rules: NO hardcoded API keys/secrets, NO shell=True, NO eval/Function, NO dangerouslySetInnerHTML/innerHTML, parameterized SQL only, strict Firestore ownership rules.',
+        'Security rules: NO hardcoded API keys/secrets, NO shell=True, NO eval/Function, NO dangerouslySetInnerHTML/innerHTML, parameterized SQL only, strict Supabase RLS ownership rules.',
         'Make sure tests/store.test.mjs uses ONLY built-in node:test and node:assert/strict importing ../backend/store.mjs so it executes natively on Node 22 with zero external npm installs!',
       ].join(' '),
       input: [
         buildCtx,
         'Generate these exact clean, working files:',
-        '1. `database/schema.sql` (normalized tables, constraints, indexes)',
-        '2. `database/firestore.rules` (Firestore rules isolating records to request.auth.uid)',
+        '1. `database/schema.sql` (normalized PostgreSQL tables, constraints, indexes)',
+        '2. `database/rls_policies.sql` (Supabase Row Level Security policies isolating records to auth.uid())',
         '3. `backend/store.mjs` (pure Node.js ES module CRUD store for tasks using Map/in-memory or temp JSON file, supporting create, list, filter, update, delete, stats; zero external packages)',
         '4. `tests/store.test.mjs` (real node:test + node:assert/strict tests covering create, edit, filter, completion toggle, and delete against ../backend/store.mjs)',
         '5. `frontend/package.json`',
         '6. `frontend/index.html`',
-        '7. `frontend/src/lib/firebaseConfig.ts` (clean placeholder-free env-var driven Firebase client initialization helper for tasks collection)',
+        '7. `frontend/src/lib/supabaseClient.ts` (clean placeholder-free env-var driven Supabase client initialization helper for tasks table)',
         '8. `frontend/src/App.tsx` (responsive React TypeScript Task Management Dashboard with create, edit, delete, filter by status/priority, completion tracking, progress metrics, clean dark/light Tailwind UI)',
       ].join('\n\n'),
       schema: {
@@ -1000,9 +1000,9 @@ async function finalizeControlPause(state: Phase4RunState) {
 
 /**
  * Returns sanitized bundle so the authenticated client SDK can mirror
- * real Phase 4 outputs directly into Cloud Firestore under firestore.rules.
+ * real Phase 4 outputs directly into Supabase PostgreSQL under RLS.
  */
-export async function buildPhase4FirestoreBundle(companyId: number, devProjectId: number) {
+export async function buildPhase4SupabaseBundle(companyId: number, devProjectId: number) {
   const [project] = await db
     .select()
     .from(devProjects)

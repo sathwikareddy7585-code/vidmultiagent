@@ -18,7 +18,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiJsonRequest, isJsonContentType, safeParseJsonResponse } from '../../lib/apiClient.ts';
-import { getAuthToken } from '../../lib/firebase.ts';
+import { getAuthToken } from '../../lib/supabase.ts';
 import type { Company, DevProjectSnapshot } from '../../types.ts';
 import { PrimaryButton, SecondaryButton, StatusText, inputClassName } from '../ui.tsx';
 

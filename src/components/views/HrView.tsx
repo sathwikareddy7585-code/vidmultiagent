@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
 import type { Company, HrRecord } from '../../types.ts';
 import {
   FieldLabel,
@@ -25,12 +25,12 @@ export function HrView({ company }: { company: Company }) {
   const [summary, setSummary] = useState('');
 
   const [error, setError] = useState<string | null>(null);
-  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+  const sbCompanyId = company.supabaseId;
 
   const load = async () => {
     setLoading(true);
     setError(null);
-    if (fsCompanyId) {
+    if (sbCompanyId) {
       setRecords([]);
       setLoading(false);
       return;
@@ -39,7 +39,7 @@ export function HrView({ company }: { company: Company }) {
       const { data: json } = await apiJsonRequest<{ records?: HrRecord[] }>(`/api/companies/${company.id}/hr`);
       setRecords(json.records ?? []);
     } catch (err) {
-      if (!shouldFallbackToFirestoreClient(err)) {
+      if (!shouldFallbackToSupabaseClient(err)) {
         setError(err instanceof Error ? err.message : 'Unable to load HR records.');
       }
     } finally {
@@ -49,11 +49,11 @@ export function HrView({ company }: { company: Company }) {
 
   useEffect(() => {
     void load();
-  }, [company.id, fsCompanyId]);
+  }, [company.id, sbCompanyId]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (fsCompanyId) {
+    if (sbCompanyId) {
       setError('HR record persistence requires the Express backend in this version.');
       return;
     }

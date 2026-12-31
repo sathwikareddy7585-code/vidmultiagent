@@ -26,10 +26,12 @@ export interface UserProfile {
   email: string;
   displayName: string;
   role: string;
+  isAnonymous?: boolean;
 }
 
 export interface Company {
   id: number;
+  supabaseId?: string;
   ownerId: number;
   name: string;
   industry: string;

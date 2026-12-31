@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw, UserPlus, Wrench } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
-import { listAgents, listDepartments, stableNumericId } from '../../lib/firestore/index.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
+import { listAgents, listDepartments, stableNumericId } from '../../lib/supabase/index.ts';
 import type {
   Agent,
   AgentExecution,
@@ -26,17 +26,17 @@ export function OrgChartView({ company, refreshKey = 0 }: { company: Company; re
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
-  const [firestoreMode, setFirestoreMode] = useState(Boolean(fsCompanyId));
+  const sbCompanyId = company.supabaseId;
+  const [supabaseMode, setSupabaseMode] = useState(Boolean(sbCompanyId));
 
-  const loadFromFirestore = async (targetFsId: string) => {
-    const [fsDepts, fsAgents] = await Promise.all([listDepartments(targetFsId, 50), listAgents(targetFsId, 100)]);
+  const loadFromSupabase = async (targetSbId: string) => {
+    const [sbDepts, sbAgents] = await Promise.all([listDepartments(targetSbId, 50), listAgents(targetSbId, 100)]);
     const deptIdMap = new Map<string, number>();
     const agentIdMap = new Map<string, number>();
-    for (const d of fsDepts) deptIdMap.set(d.id, stableNumericId(d.id));
-    for (const a of fsAgents) agentIdMap.set(a.id, stableNumericId(a.id));
+    for (const d of sbDepts) deptIdMap.set(d.id, stableNumericId(d.id));
+    for (const a of sbAgents) agentIdMap.set(a.id, stableNumericId(a.id));
     setDepartments(
-      fsDepts.map((d) => ({
+      sbDepts.map((d) => ({
         id: deptIdMap.get(d.id)!,
         companyId: company.id,
         name: d.name,
@@ -52,7 +52,7 @@ export function OrgChartView({ company, refreshKey = 0 }: { company: Company; re
       })),
     );
     setAgents(
-      fsAgents.map((a) => ({
+      sbAgents.map((a) => ({
         id: agentIdMap.get(a.id)!,
         companyId: company.id,
         departmentId: a.departmentId ? (deptIdMap.get(a.departmentId) ?? null) : null,
@@ -72,23 +72,23 @@ export function OrgChartView({ company, refreshKey = 0 }: { company: Company; re
     setTasks([]);
     setCommunications([]);
     setLimits({
-      departmentCount: fsDepts.length,
+      departmentCount: sbDepts.length,
       standardDepartmentTarget: 11,
       missingStandardDepartments: [],
-      agentCount: fsAgents.length,
-      busyAgentCount: fsAgents.filter((a) => a.status === 'busy').length,
+      agentCount: sbAgents.length,
+      busyAgentCount: sbAgents.filter((a) => a.status === 'busy').length,
       limits: { maxChainHops: 9, maxRevisions: 1, maxAgentTimeoutMs: 45_000, maxDynamicEmployeesPerCall: 3 },
       recentExecutions: [],
     });
-    setFirestoreMode(true);
+    setSupabaseMode(true);
   };
 
   const load = async () => {
     setLoading(true);
     setError(null);
     try {
-      if (fsCompanyId) {
-        await loadFromFirestore(fsCompanyId);
+      if (sbCompanyId) {
+        await loadFromSupabase(sbCompanyId);
         return;
       }
       const [aRes, dRes, tRes, cRes, lRes] = await Promise.all([
@@ -103,14 +103,14 @@ export function OrgChartView({ company, refreshKey = 0 }: { company: Company; re
       setTasks(tRes.data.tasks ?? []);
       setCommunications(cRes.data.communications ?? []);
       setLimits(lRes.data);
-      setFirestoreMode(false);
+      setSupabaseMode(false);
     } catch (err) {
-      if (shouldFallbackToFirestoreClient(err) && fsCompanyId) {
+      if (shouldFallbackToSupabaseClient(err) && sbCompanyId) {
         try {
-          await loadFromFirestore(fsCompanyId);
+          await loadFromSupabase(sbCompanyId);
           return;
-        } catch (fsErr) {
-          setError(fsErr instanceof Error ? fsErr.message : 'Unable to load org chart from Firestore.');
+        } catch (sbErr) {
+          setError(sbErr instanceof Error ? sbErr.message : 'Unable to load org chart from Supabase.');
           return;
         }
       }
@@ -122,11 +122,11 @@ export function OrgChartView({ company, refreshKey = 0 }: { company: Company; re
 
   useEffect(() => {
     void load();
-  }, [company.id, fsCompanyId, refreshKey]);
+  }, [company.id, sbCompanyId, refreshKey]);
 
   const handleGenerateOne = async (dept: Department) => {
-    if (firestoreMode) {
-      setError('CHRO specialist generation requires the Express + Gemini backend. Your core organization is active in Cloud Firestore.');
+    if (supabaseMode) {
+      setError('CHRO specialist generation runs in AI Activation Workbench or via the Express + Gemini backend. Your core organization is active in Supabase.');
       return;
     }
     setGeneratingDeptId(dept.id);
@@ -155,14 +155,14 @@ export function OrgChartView({ company, refreshKey = 0 }: { company: Company; re
   };
 
   const handleRepair = async () => {
-    if (firestoreMode && fsCompanyId) {
+    if (supabaseMode && sbCompanyId) {
       setRepairing(true);
       setError(null);
       try {
-        await loadFromFirestore(fsCompanyId);
-        setNotice('Verified departments and reporting hierarchy directly from Cloud Firestore.');
+        await loadFromSupabase(sbCompanyId);
+        setNotice('Verified departments and reporting hierarchy directly from Supabase.');
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to verify Firestore hierarchy.');
+        setError(err instanceof Error ? err.message : 'Unable to verify Supabase hierarchy.');
       } finally {
         setRepairing(false);
       }
@@ -223,7 +223,7 @@ export function OrgChartView({ company, refreshKey = 0 }: { company: Company; re
     <div className="space-y-8">
       <PageHeader
         title="Organization Chart"
-        description="Live reporting hierarchy from PostgreSQL showing Founder to CEO, executives, department heads, team leads, and AI employees with workload counts."
+        description="Live reporting hierarchy from Supabase PostgreSQL showing Founder to CEO, executives, department heads, team leads, and AI employees with workload counts."
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {missingCount > 0 && (

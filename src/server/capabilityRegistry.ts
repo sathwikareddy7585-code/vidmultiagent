@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import firebaseConfig from '../../firebase-applet-config.json';
+import { getPublicMeta } from '../../api/_lib/http.js';
 import { detectExecutionCapabilities } from './executionWorker.ts';
 import { generateStructuredJSON } from './gemini.ts';
 import { resolveActiveAiProvider } from './aiProvider.ts';
@@ -11,7 +11,7 @@ export type CapabilityStatus = 'available' | 'limited' | 'unavailable';
 export interface CapabilityEntry {
   key: string;
   label: string;
-  category: 'firebase' | 'ai' | 'runtime' | 'validation' | 'preview';
+  category: 'supabase' | 'ai' | 'runtime' | 'validation' | 'preview';
   status: CapabilityStatus;
   details: string;
 }
@@ -19,8 +19,8 @@ export interface CapabilityEntry {
 export interface CapabilityRegistryReport {
   checkedAt: string;
   modelName: string;
-  firebaseProjectId: string;
-  firestoreDatabaseId: string;
+  supabaseConfigured: boolean;
+  supabaseProjectRef: string;
   capabilities: CapabilityEntry[];
   limitations: string[];
   lastProbe: {
@@ -79,8 +79,8 @@ export async function buildCapabilityRegistry(): Promise<CapabilityRegistryRepor
   const checkedAt = new Date().toISOString();
   const execCaps = detectExecutionCapabilities();
   const aiResolved = await resolveActiveAiProvider();
-  const hasGeminiKey = Boolean(process.env['GEMINI_API_KEY']?.trim());
-  const hasFirestoreDb = Boolean((firebaseConfig as Record<string, string>)['firestoreDatabaseId']);
+  const meta = getPublicMeta();
+  const hasGeminiKey = meta.aiConfigured;
   const workspaceDir = path.resolve(process.cwd(), 'workspace');
   let workspaceWritable = false;
   try {
@@ -95,35 +95,37 @@ export async function buildCapabilityRegistry(): Promise<CapabilityRegistryRepor
 
   const capabilities: CapabilityEntry[] = [
     {
-      key: 'firebase_auth',
-      label: 'Firebase Authentication (Google Sign-In)',
-      category: 'firebase',
-      status: firebaseConfig.authDomain ? 'available' : 'unavailable',
-      details: `Auth domain: ${firebaseConfig.authDomain || 'missing'}. Email/Password requires manual Console enablement.`,
+      key: 'supabase_auth',
+      label: 'Supabase Anonymous Auth & Optional Linking',
+      category: 'supabase',
+      status: meta.supabaseConfigured ? 'available' : 'unavailable',
+      details: meta.supabaseConfigured
+        ? `Supabase project "${meta.supabaseProjectRef || 'configured'}" with persistent anonymous sessions and optional email/Google linking.`
+        : 'Set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY in environment variables.',
     },
     {
-      key: 'firestore_db',
-      label: 'Cloud Firestore Named Database (Spark)',
-      category: 'firebase',
-      status: hasFirestoreDb ? 'available' : 'unavailable',
-      details: hasFirestoreDb
-        ? `Provisioned database ${(firebaseConfig as Record<string, string>)['firestoreDatabaseId']} with hardened client-side security rules.`
-        : 'firestoreDatabaseId missing in firebase-applet-config.json.',
+      key: 'supabase_postgres',
+      label: 'Supabase PostgreSQL + Row Level Security',
+      category: 'supabase',
+      status: meta.supabaseConfigured ? 'available' : 'unavailable',
+      details: meta.supabaseConfigured
+        ? 'Normalized relational schema with foreign keys, indexes, updated_at triggers, and strict auth.uid() RLS.'
+        : 'Awaiting Supabase URL and publishable key.',
     },
     {
-      key: 'admin_firestore_write',
-      label: 'Server-side Admin Firestore Writes',
-      category: 'firebase',
-      status: 'unavailable',
-      details: 'Starter Tier projects disallow IAM-based server Admin Firestore writes; client SDK + security rules handle Firestore persistence.',
+      key: 'supabase_realtime',
+      label: 'Supabase Realtime Subscriptions',
+      category: 'supabase',
+      status: meta.supabaseConfigured ? 'available' : 'unavailable',
+      details: 'Live dashboard sync via postgres_changes channels (supabase_realtime publication).',
     },
     {
       key: 'managed_gemini',
-      label: 'Platform-Managed Gemini Runtime',
+      label: 'Server-Side Gemini Runtime',
       category: 'ai',
       status: hasGeminiKey && aiResolved.active !== 'unavailable' ? 'available' : 'unavailable',
       details: hasGeminiKey
-        ? `Active provider: ${aiResolved.active} (${aiResolved.model || DEV_MODEL_NAME}). Zero manual API key entry.`
+        ? `Active provider: ${aiResolved.active} (${aiResolved.model || DEV_MODEL_NAME}). API key stays server-side.`
         : aiResolved.reason,
     },
     {
@@ -139,13 +141,6 @@ export async function buildCapabilityRegistry(): Promise<CapabilityRegistryRepor
       category: 'ai',
       status: hasGeminiKey ? 'available' : 'unavailable',
       details: 'Supported via Interactions API function declarations and validated server-side Action Requests.',
-    },
-    {
-      key: 'streaming',
-      label: 'Model Response Streaming',
-      category: 'ai',
-      status: 'limited',
-      details: 'SDK supports streaming; Phase 4 uses non-streaming structured JSON by default for quota reliability and strict schema validation.',
     },
     {
       key: 'workspace_fs',
@@ -181,23 +176,25 @@ export async function buildCapabilityRegistry(): Promise<CapabilityRegistryRepor
       key: 'background_workers',
       label: 'Persistent Background Queue Workers',
       category: 'runtime',
-      status: 'limited',
-      details: 'Runs while app runtime is active using in-process scheduler + persisted PostgreSQL/Firestore checkpoints for resume.',
+      status: meta.serviceRoleConfigured ? 'available' : 'limited',
+      details: meta.serviceRoleConfigured
+        ? 'SUPABASE_SERVICE_ROLE_KEY present for worker/worker.ts and claim_next_workflow_step RPC.'
+        : 'Runs via active-session checkpointed steps. Deploy worker/worker.ts with SUPABASE_SERVICE_ROLE_KEY for unattended execution.',
     },
   ];
 
   const limitations = [
-    'Server-side firebase-admin cannot write Firestore on Starter Tier projects; client SDK sync enforces security rules.',
+    'Unattended background workers require deploying worker/worker.ts with SUPABASE_SERVICE_ROLE_KEY.',
     'Single-app cloud preview cannot host separately generated nested applications as live sub-URLs; export ZIP to run locally.',
-    'No Docker daemon, pip, FastAPI, or pytest inside this container; Python stdlib checks (py_compile, unittest) and Node checks (node --check, node --test) execute natively.',
+    'No Docker daemon, pip, FastAPI, or pytest inside this container; Python stdlib checks and Node checks execute natively.',
     `Free Tier daily Gemini quota applies (~20 req/day on ${DEV_MODEL_NAME}); workflows pause cleanly with saved checkpoints when rate-limited.`,
   ];
 
   return {
     checkedAt,
     modelName: aiResolved.model || DEV_MODEL_NAME,
-    firebaseProjectId: firebaseConfig.projectId,
-    firestoreDatabaseId: (firebaseConfig as Record<string, string>)['firestoreDatabaseId'] || '',
+    supabaseConfigured: meta.supabaseConfigured,
+    supabaseProjectRef: meta.supabaseProjectRef,
     capabilities,
     limitations,
     lastProbe: lastProbeResult,

@@ -1,9 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { BookOpen, Pause, Play, Plus, Sparkles } from 'lucide-react';
-import { collection, getDocs, limit, query } from 'firebase/firestore';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
-import { db } from '../../lib/firebase.ts';
-import { saveCompanyMemory, setCompanyWorkflowStatus, stableNumericId, updateCompanyProfile, type FsCompanyMemory } from '../../lib/firestore/index.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
+import {
+  listCompanyMemory,
+  saveCompanyMemory,
+  setCompanyWorkflowStatus,
+  stableNumericId,
+  updateCompanyProfile,
+} from '../../lib/supabase/index.ts';
 import type { Company, KnowledgeDoc } from '../../types.ts';
 import {
   FieldLabel,
@@ -30,33 +34,30 @@ export function MyCompanyView({
   const [error, setError] = useState<string | null>(null);
   const [bannerFailed, setBannerFailed] = useState(false);
 
-  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+  const sbCompanyId = company.supabaseId;
 
   const loadDocs = async () => {
     try {
-      if (fsCompanyId) {
-        const snap = await getDocs(query(collection(db, 'companies', fsCompanyId, 'company_memory'), limit(30)));
+      if (sbCompanyId) {
+        const items = await listCompanyMemory(sbCompanyId, 40);
         setDocs(
-          snap.docs.map((d) => {
-            const m = d.data() as FsCompanyMemory;
-            return {
-              id: stableNumericId(m.id),
-              companyId: company.id,
-              title: m.title,
-              docType: m.memoryType,
-              content: m.content,
-              allowedDepartments: ['all'],
-              authorName: m.authorName || 'AutoCompany',
-              createdAt: new Date().toISOString(),
-            };
-          }),
+          items.map((m) => ({
+            id: stableNumericId(m.id),
+            companyId: company.id,
+            title: m.title,
+            docType: m.memoryType,
+            content: m.content,
+            allowedDepartments: ['all'],
+            authorName: m.authorName || 'AutoCompany',
+            createdAt: m.createdAt || new Date().toISOString(),
+          })),
         );
         return;
       }
       const { data: json } = await apiJsonRequest<{ docs?: KnowledgeDoc[] }>(`/api/companies/${company.id}/knowledge`);
       setDocs(json.docs ?? []);
     } catch (err) {
-      if (!shouldFallbackToFirestoreClient(err)) {
+      if (!shouldFallbackToSupabaseClient(err)) {
         setError(err instanceof Error ? err.message : 'Unable to load company knowledge docs.');
       }
     }
@@ -64,13 +65,13 @@ export function MyCompanyView({
 
   useEffect(() => {
     void loadDocs();
-  }, [company.id, fsCompanyId]);
+  }, [company.id, sbCompanyId]);
 
   const handleCeoPlan = async () => {
     setBusyCeo(true);
     setError(null);
     try {
-      if (fsCompanyId) {
+      if (sbCompanyId) {
         const { data } = await apiJsonRequest<{
           output?: { strategicPlan?: string };
         }>('/api/ai/ceo-plan', {
@@ -88,7 +89,7 @@ export function MyCompanyView({
         });
         const plan = data.output?.strategicPlan;
         if (!plan) throw new Error('CEO plan endpoint returned no strategicPlan text.');
-        await updateCompanyProfile(fsCompanyId, { ceoStrategicPlan: plan });
+        await updateCompanyProfile(sbCompanyId, { ceoStrategicPlan: plan });
         onCompanyChange({ ...company, ceoStrategicPlan: plan });
         return;
       }
@@ -109,8 +110,8 @@ export function MyCompanyView({
     const next = company.workflowStatus === 'active' ? 'paused' : 'active';
     setError(null);
     try {
-      if (fsCompanyId) {
-        await setCompanyWorkflowStatus(fsCompanyId, next);
+      if (sbCompanyId) {
+        await setCompanyWorkflowStatus(sbCompanyId, next);
         onCompanyChange({ ...company, workflowStatus: next });
         return;
       }
@@ -128,8 +129,8 @@ export function MyCompanyView({
     e.preventDefault();
     setError(null);
     try {
-      if (fsCompanyId) {
-        await saveCompanyMemory(fsCompanyId, {
+      if (sbCompanyId) {
+        await saveCompanyMemory(sbCompanyId, {
           title: docTitle,
           memoryType: docType === 'policy' || docType === 'decision' ? docType : 'fact',
           content: docContent,

@@ -91,7 +91,7 @@ import { runQuotaSmartNativeBuild } from './src/server/nativeCompactPipeline.ts'
 import { buildCapabilityRegistry, runLiveNativeAiProbe } from './src/server/capabilityRegistry.ts';
 import { listPhase4ToolsMetadata } from './src/server/agentRuntimeTools.ts';
 import {
-  buildPhase4FirestoreBundle,
+  buildPhase4SupabaseBundle,
   controlPhase4Run,
   getPhase4RunState,
   startPhase4AutonomousRun,
@@ -100,6 +100,8 @@ import {
   handleAiCeoPlan,
   handleAiProbe,
   handleCapabilities,
+  handlePublicSupabaseConfig,
+  handleWorkerTick,
   handleWorkflowResume,
   handleWorkflowStart,
 } from './api/_lib/router.ts';
@@ -150,6 +152,11 @@ app.get('/api/health', (req, res) => {
     aiConfigured: Boolean(process.env['GEMINI_API_KEY']?.trim()),
     checkedAt: new Date().toISOString(),
   });
+});
+
+// Public browser-safe Supabase runtime configuration (never exposes secrets)
+app.get('/api/config/supabase', (req, res) => {
+  void handlePublicSupabaseConfig(req as unknown as ServerlessRequest, res as unknown as ServerlessResponse);
 });
 
 function parseId(raw: string): number | null {
@@ -1961,7 +1968,7 @@ app.post('/api/companies/:companyId/phase4/runs/:devProjectId/control', requireA
   }
 });
 
-app.get('/api/companies/:companyId/phase4/runs/:devProjectId/firestore-bundle', requireAuth, async (req: AuthRequest, res) => {
+app.get('/api/companies/:companyId/phase4/runs/:devProjectId/supabase-bundle', requireAuth, async (req: AuthRequest, res) => {
   try {
     const ctx = await resolveCompany(req, res);
     if (!ctx) return;
@@ -1970,14 +1977,14 @@ app.get('/api/companies/:companyId/phase4/runs/:devProjectId/firestore-bundle', 
       res.status(400).json({ error: 'Invalid project ID' });
       return;
     }
-    const bundle = await buildPhase4FirestoreBundle(ctx.company.id, devProjectId);
+    const bundle = await buildPhase4SupabaseBundle(ctx.company.id, devProjectId);
     if (!bundle) {
       res.status(404).json({ error: 'Project not found' });
       return;
     }
     res.json({ bundle });
   } catch (error) {
-    sendError(res, error, 'Failed to build Firestore sync bundle');
+    sendError(res, error, 'Failed to build Supabase sync bundle');
   }
 });
 
@@ -2354,6 +2361,7 @@ app.all('/api/ai/generate-team', wrapServerless(handleGenerateTeam));
 app.all('/api/workflows/start', wrapServerless(handleWorkflowStart));
 app.all('/api/workflows/resume', wrapServerless(handleWorkflowResume));
 app.all('/api/workflows/step', wrapServerless(handleAiStep));
+app.all('/api/worker/tick', wrapServerless(handleWorkerTick));
 
 // Strict JSON 404 catch-all so /api/* never falls through to Vite source serving or SPA index.html
 app.use('/api', (req, res) => {

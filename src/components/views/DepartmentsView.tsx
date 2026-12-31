@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Plus } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
-import { listAgents, listDepartments, stableNumericId } from '../../lib/firestore/index.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
+import { listAgents, listDepartments, stableNumericId } from '../../lib/supabase/index.ts';
 import type { Agent, Company, Department } from '../../types.ts';
 import {
   FieldLabel,
@@ -13,9 +13,8 @@ import {
   inputClassName,
 } from '../ui.tsx';
 
-function getFsId(company: Company): string | null {
-  const id = (company as Company & { firestoreId?: string }).firestoreId;
-  return typeof id === 'string' && id.trim() ? id.trim() : null;
+function getSbId(company: Company): string | null {
+  return typeof company.supabaseId === 'string' && company.supabaseId.trim() ? company.supabaseId.trim() : null;
 }
 
 export function DepartmentsView({ company }: { company: Company }) {
@@ -30,9 +29,9 @@ export function DepartmentsView({ company }: { company: Company }) {
   const [objectives, setObjectives] = useState('');
   const [budget, setBudget] = useState('25000');
 
-  const loadFromFirestore = async (fsId: string) => {
-    const [fsDepts, fsAgents] = await Promise.all([listDepartments(fsId, 50), listAgents(fsId, 100)]);
-    const mappedAgents: Agent[] = fsAgents.map((a) => ({
+  const loadFromSupabase = async (sbId: string) => {
+    const [sbDepts, sbAgents] = await Promise.all([listDepartments(sbId, 50), listAgents(sbId, 100)]);
+    const mappedAgents: Agent[] = sbAgents.map((a) => ({
       id: stableNumericId(a.id),
       companyId: company.id,
       departmentId: a.departmentId ? stableNumericId(a.departmentId) : null,
@@ -48,7 +47,7 @@ export function DepartmentsView({ company }: { company: Company }) {
       currentTaskSummary: a.currentTaskSummary || null,
       performanceHistory: [],
     }));
-    const mappedDepts: Department[] = fsDepts.map((d) => ({
+    const mappedDepts: Department[] = sbDepts.map((d) => ({
       id: stableNumericId(d.id),
       companyId: company.id,
       name: d.name,
@@ -69,10 +68,10 @@ export function DepartmentsView({ company }: { company: Company }) {
   const load = async () => {
     setLoading(true);
     setError(null);
-    const fsId = getFsId(company);
+    const sbId = getSbId(company);
     try {
-      if (fsId) {
-        await loadFromFirestore(fsId);
+      if (sbId) {
+        await loadFromSupabase(sbId);
         return;
       }
       const [dRes, aRes] = await Promise.all([
@@ -82,8 +81,8 @@ export function DepartmentsView({ company }: { company: Company }) {
       setDepartments(dRes.data.departments ?? []);
       setAgents(aRes.data.agents ?? []);
     } catch (err) {
-      if (shouldFallbackToFirestoreClient(err) && fsId) {
-        await loadFromFirestore(fsId);
+      if (shouldFallbackToSupabaseClient(err) && sbId) {
+        await loadFromSupabase(sbId);
       } else {
         setError(err instanceof Error ? err.message : 'Unable to load departments.');
       }
@@ -94,7 +93,7 @@ export function DepartmentsView({ company }: { company: Company }) {
 
   useEffect(() => {
     void load();
-  }, [company.id]);
+  }, [company.id, company.supabaseId]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -118,8 +117,8 @@ export function DepartmentsView({ company }: { company: Company }) {
       await load();
     } catch (err) {
       setError(
-        shouldFallbackToFirestoreClient(err)
-          ? 'Custom department creation runs via the Express backend. Core 11 departments are already synced in Firestore.'
+        shouldFallbackToSupabaseClient(err)
+          ? 'Custom department creation runs via the Express backend. Core 11 departments are already synced in Supabase.'
           : err instanceof Error
             ? err.message
             : 'Unable to create department.',

@@ -3,7 +3,7 @@ import react from '@vitejs/plugin-react';
 import {execSync} from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
 
 function resolveBuildMeta() {
   let pkgVersion = '0.0.0';
@@ -30,13 +30,28 @@ function resolveBuildMeta() {
   };
 }
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
   const buildMeta = resolveBuildMeta();
+  // Ensure VITE_* variables from .env / .env.local / host environment are consistently loaded
+  // without ever injecting server-only secrets into the browser bundle.
+  const viteEnv = loadEnv(mode, process.cwd(), 'VITE_');
+  const resolvedUrl = (viteEnv.VITE_SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const resolvedKey = (
+    viteEnv.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    viteEnv.VITE_SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+
   return {
+    envPrefix: 'VITE_',
     define: {
       __APP_VERSION__: JSON.stringify(buildMeta.version),
       __APP_COMMIT__: JSON.stringify(buildMeta.commit),
       __BUILD_TIME__: JSON.stringify(buildMeta.buildTime),
+      ...(resolvedUrl ? {'import.meta.env.VITE_SUPABASE_URL': JSON.stringify(resolvedUrl)} : {}),
+      ...(resolvedKey ? {'import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY': JSON.stringify(resolvedKey)} : {}),
     },
     plugins: [
       react(),

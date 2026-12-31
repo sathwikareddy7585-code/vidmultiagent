@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Plus } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
-import { createProject, listDepartments, listProjects, stableNumericId } from '../../lib/firestore/index.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
+import { createProject, listDepartments, listProjects, stableNumericId } from '../../lib/supabase/index.ts';
 import type { Company, Department, Project } from '../../types.ts';
 import {
   EmptyState,
@@ -15,15 +15,14 @@ import {
   inputClassName,
 } from '../ui.tsx';
 
-function getFsId(company: Company): string | null {
-  const id = (company as Company & { firestoreId?: string }).firestoreId;
-  return typeof id === 'string' && id.trim() ? id.trim() : null;
+function getSbId(company: Company): string | null {
+  return typeof company.supabaseId === 'string' && company.supabaseId.trim() ? company.supabaseId.trim() : null;
 }
 
 export function ProjectsView({ company }: { company: Company }) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
-  const [deptFsIdMap, setDeptFsIdMap] = useState<Record<number, string>>({});
+  const [deptSbIdMap, setDeptSbIdMap] = useState<Record<number, string>>({});
   const [loading, setLoading] = useState(true);
   const [createOpen, setCreateOpen] = useState(false);
 
@@ -33,11 +32,11 @@ export function ProjectsView({ company }: { company: Company }) {
   const [priority, setPriority] = useState('high');
   const [targetDate, setTargetDate] = useState('');
 
-  const loadFromFirestore = async (fsId: string) => {
-    const [fsProjects, fsDepts] = await Promise.all([listProjects(fsId, 50), listDepartments(fsId, 50)]);
+  const loadFromSupabase = async (sbId: string) => {
+    const [sbProjects, sbDepts] = await Promise.all([listProjects(sbId, 50), listDepartments(sbId, 50)]);
     const dMap: Record<number, string> = {};
     setDepartments(
-      fsDepts.map((d) => {
+      sbDepts.map((d) => {
         const nid = stableNumericId(d.id);
         dMap[nid] = d.id;
         return {
@@ -56,9 +55,9 @@ export function ProjectsView({ company }: { company: Company }) {
         };
       }),
     );
-    setDeptFsIdMap(dMap);
+    setDeptSbIdMap(dMap);
     setProjects(
-      fsProjects.map((p) => ({
+      sbProjects.map((p) => ({
         id: stableNumericId(p.id),
         companyId: company.id,
         departmentId: p.departmentId ? stableNumericId(p.departmentId) : null,
@@ -75,10 +74,10 @@ export function ProjectsView({ company }: { company: Company }) {
 
   const load = async () => {
     setLoading(true);
-    const fsId = getFsId(company);
+    const sbId = getSbId(company);
     try {
-      if (fsId) {
-        await loadFromFirestore(fsId);
+      if (sbId) {
+        await loadFromSupabase(sbId);
         return;
       }
       const [pRes, dRes] = await Promise.all([
@@ -88,8 +87,8 @@ export function ProjectsView({ company }: { company: Company }) {
       setProjects(pRes.data.projects ?? []);
       setDepartments(dRes.data.departments ?? []);
     } catch (err) {
-      if (shouldFallbackToFirestoreClient(err) && fsId) {
-        await loadFromFirestore(fsId);
+      if (shouldFallbackToSupabaseClient(err) && sbId) {
+        await loadFromSupabase(sbId);
       }
     } finally {
       setLoading(false);
@@ -98,14 +97,14 @@ export function ProjectsView({ company }: { company: Company }) {
 
   useEffect(() => {
     void load();
-  }, [company.id]);
+  }, [company.id, company.supabaseId]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const fsId = getFsId(company);
-    if (fsId) {
-      const mappedDept = deptId ? deptFsIdMap[Number(deptId)] : undefined;
-      await createProject(fsId, {
+    const sbId = getSbId(company);
+    if (sbId) {
+      const mappedDept = deptId ? deptSbIdMap[Number(deptId)] : undefined;
+      await createProject(sbId, {
         name: name.trim(),
         description: description.trim(),
         departmentId: mappedDept,

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Download, Sparkles } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
+import { listReports, stableNumericId } from '../../lib/supabase/index.ts';
 import type { Company, CompanyReport } from '../../types.ts';
 import {
   EmptyState,
@@ -31,14 +32,34 @@ export function ReportsView({ company }: { company: Company }) {
   const [selected, setSelected] = useState<CompanyReport | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+  const sbCompanyId = company.supabaseId;
 
   const load = async () => {
     setLoading(true);
     setError(null);
-    if (fsCompanyId) {
-      setReports([]);
-      setLoading(false);
+    if (sbCompanyId) {
+      try {
+        const items = await listReports(sbCompanyId, 30);
+        setReports(
+          items.map((r) => ({
+            id: stableNumericId(r.id),
+            companyId: company.id,
+            departmentId: r.departmentId ? stableNumericId(r.departmentId) : null,
+            reportType: r.reportType,
+            title: r.title,
+            summary: r.summary || '',
+            content: r.contentMarkdown,
+            recommendations: [],
+            generatedByName: r.authorName,
+            isAiGenerated: true,
+            createdAt: r.createdAt || new Date().toISOString(),
+          })),
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to load reports from Supabase.');
+      } finally {
+        setLoading(false);
+      }
       return;
     }
     try {
@@ -47,7 +68,7 @@ export function ReportsView({ company }: { company: Company }) {
       );
       setReports(json.reports ?? []);
     } catch (err) {
-      if (!shouldFallbackToFirestoreClient(err)) {
+      if (!shouldFallbackToSupabaseClient(err)) {
         setError(err instanceof Error ? err.message : 'Unable to load reports.');
       }
     } finally {
@@ -57,11 +78,11 @@ export function ReportsView({ company }: { company: Company }) {
 
   useEffect(() => {
     void load();
-  }, [company.id, fsCompanyId]);
+  }, [company.id, sbCompanyId]);
 
   const handleGenerate = async () => {
-    if (fsCompanyId) {
-      setError('Executive report generation endpoint requires the Express backend. Use Product Development → Phase 4 Execution Engine for real serverless AI briefings saved to Firestore.');
+    if (sbCompanyId) {
+      setError('Executive report generation endpoint requires the Express backend. Use Product Development → Phase 4 Execution Engine or AI Activation Workbench for real serverless AI briefings saved to Supabase.');
       return;
     }
     setGenerating(true);
@@ -98,7 +119,7 @@ export function ReportsView({ company }: { company: Company }) {
     <div className="space-y-6">
       <PageHeader
         title="Company Reports"
-        description="Executive briefings synthesized from live PostgreSQL records, clearly distinguishing stored metrics from AI recommendations."
+        description="Executive briefings synthesized from live Supabase PostgreSQL records, clearly distinguishing stored metrics from AI recommendations."
         actions={
           <>
             <select

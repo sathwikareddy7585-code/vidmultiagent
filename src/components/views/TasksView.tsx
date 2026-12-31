@@ -1,9 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Play, Plus, ShieldCheck } from 'lucide-react';
-import { collection, getDocs, limit, query } from 'firebase/firestore';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
-import { db } from '../../lib/firebase.ts';
-import { createTask as fsCreateTask, listAgents, listDepartments, listProjects, stableNumericId, type FsTask } from '../../lib/firestore/index.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
+import {
+  createTask as sbCreateTask,
+  listAgents,
+  listDepartments,
+  listProjects,
+  listTasks,
+  stableNumericId,
+  subscribeCompanyTable,
+} from '../../lib/supabase/index.ts';
 import type { Agent, Company, Department, Task } from '../../types.ts';
 import {
   FieldLabel,
@@ -37,45 +43,38 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
   const [priority, setPriority] = useState<Task['priority']>('medium');
   const [dueDate, setDueDate] = useState('');
 
-  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
-  const [firestoreMode, setFirestoreMode] = useState(Boolean(fsCompanyId));
+  const sbCompanyId = company.supabaseId;
+  const [supabaseMode, setSupabaseMode] = useState(Boolean(sbCompanyId));
 
-  const loadFromFirestore = async (targetFsId: string) => {
-    const [fsAgents, fsDepts, fsProjects] = await Promise.all([
-      listAgents(targetFsId, 100),
-      listDepartments(targetFsId, 50),
-      listProjects(targetFsId, 10),
+  const loadFromSupabase = async (targetSbId: string) => {
+    const [sbAgents, sbDepts, sbTasks] = await Promise.all([
+      listAgents(targetSbId, 100),
+      listDepartments(targetSbId, 50),
+      listTasks(targetSbId, 100),
     ]);
     const agentMap = new Map<string, number>();
     const deptMap = new Map<string, number>();
-    for (const a of fsAgents) agentMap.set(a.id, stableNumericId(a.id));
-    for (const d of fsDepts) deptMap.set(d.id, stableNumericId(d.id));
-    const loadedTasks: Task[] = [];
-    for (const p of fsProjects.slice(0, 5)) {
-      const snap = await getDocs(query(collection(db, 'companies', targetFsId, 'projects', p.id, 'tasks'), limit(20)));
-      for (const docSnap of snap.docs) {
-        const t = docSnap.data() as FsTask;
-        loadedTasks.push({
-          id: stableNumericId(t.id),
-          companyId: company.id,
-          projectId: stableNumericId(p.id),
-          departmentId: t.departmentId ? (deptMap.get(t.departmentId) ?? null) : null,
-          assigneeAgentId: t.assigneeAgentId ? (agentMap.get(t.assigneeAgentId) ?? null) : null,
-          reviewerAgentId: null,
-          title: t.title,
-          description: t.description || '',
-          priority: t.priority,
-          status: (t.status === 'cancelled' ? 'rejected' : t.status) as Task['status'],
-          resultOutput: null,
-          reviewNotes: null,
-          dueDate: null,
-          updatedAt: new Date().toISOString(),
-        });
-      }
-    }
+    for (const a of sbAgents) agentMap.set(a.id, stableNumericId(a.id));
+    for (const d of sbDepts) deptMap.set(d.id, stableNumericId(d.id));
+    const loadedTasks: Task[] = sbTasks.map((t) => ({
+      id: stableNumericId(t.id),
+      companyId: company.id,
+      projectId: t.projectId ? stableNumericId(t.projectId) : null,
+      departmentId: t.departmentId ? (deptMap.get(t.departmentId) ?? null) : null,
+      assigneeAgentId: t.assigneeAgentId ? (agentMap.get(t.assigneeAgentId) ?? null) : null,
+      reviewerAgentId: null,
+      title: t.title,
+      description: t.description || '',
+      priority: t.priority,
+      status: (t.status === 'cancelled' ? 'rejected' : t.status) as Task['status'],
+      resultOutput: t.resultOutput || null,
+      reviewNotes: t.reviewNotes || null,
+      dueDate: null,
+      updatedAt: t.updatedAt || new Date().toISOString(),
+    }));
     setTasks(loadedTasks);
     setAgents(
-      fsAgents.map((a) => ({
+      sbAgents.map((a) => ({
         id: agentMap.get(a.id)!,
         companyId: company.id,
         departmentId: a.departmentId ? (deptMap.get(a.departmentId) ?? null) : null,
@@ -93,7 +92,7 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
       })),
     );
     setDepartments(
-      fsDepts.map((d) => ({
+      sbDepts.map((d) => ({
         id: deptMap.get(d.id)!,
         companyId: company.id,
         name: d.name,
@@ -108,15 +107,15 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
         kpiSummary: d.kpiSummary ?? null,
       })),
     );
-    setFirestoreMode(true);
+    setSupabaseMode(true);
   };
 
   const load = async () => {
     setLoading(true);
     setError(null);
     try {
-      if (fsCompanyId) {
-        await loadFromFirestore(fsCompanyId);
+      if (sbCompanyId) {
+        await loadFromSupabase(sbCompanyId);
         return;
       }
       const [tRes, aRes, dRes] = await Promise.all([
@@ -127,14 +126,14 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
       setTasks(tRes.data.tasks ?? []);
       setAgents(aRes.data.agents ?? []);
       setDepartments(dRes.data.departments ?? []);
-      setFirestoreMode(false);
+      setSupabaseMode(false);
     } catch (err) {
-      if (shouldFallbackToFirestoreClient(err) && fsCompanyId) {
+      if (shouldFallbackToSupabaseClient(err) && sbCompanyId) {
         try {
-          await loadFromFirestore(fsCompanyId);
+          await loadFromSupabase(sbCompanyId);
           return;
-        } catch (fsErr) {
-          setError(fsErr instanceof Error ? fsErr.message : 'Unable to load tasks from Firestore.');
+        } catch (sbErr) {
+          setError(sbErr instanceof Error ? sbErr.message : 'Unable to load tasks from Supabase.');
           return;
         }
       }
@@ -146,19 +145,24 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
 
   useEffect(() => {
     void load();
-  }, [company.id, fsCompanyId, refreshKey]);
+  }, [company.id, sbCompanyId, refreshKey]);
+
+  useEffect(() => {
+    if (!sbCompanyId) return;
+    return subscribeCompanyTable(sbCompanyId, 'tasks', () => void loadFromSupabase(sbCompanyId));
+  }, [sbCompanyId]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     try {
-      if (firestoreMode && fsCompanyId) {
-        const projects = await listProjects(fsCompanyId, 1);
+      if (supabaseMode && sbCompanyId) {
+        const projects = await listProjects(sbCompanyId, 1);
         if (projects.length === 0) {
-          setError('Create a product project in Product Development before adding tasks in Firestore mode.');
+          setError('Create a product project in Product Development before adding tasks in Supabase mode.');
           return;
         }
-        await fsCreateTask(fsCompanyId, projects[0].id, {
+        await sbCreateTask(sbCompanyId, projects[0].id, {
           title,
           description,
           priority,
@@ -166,7 +170,7 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
         setCreateOpen(false);
         setTitle('');
         setDescription('');
-        await loadFromFirestore(fsCompanyId);
+        await loadFromSupabase(sbCompanyId);
         return;
       }
       await apiJsonRequest(`/api/companies/${company.id}/tasks`, {
@@ -190,7 +194,7 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
   };
 
   const handleExecute = async (taskId: number) => {
-    if (firestoreMode) {
+    if (supabaseMode) {
       setError('Single-task Express execution is unavailable in serverless mode. Use Product Development → Phase 4 Execution Engine for real serverless AI steps.');
       return;
     }
@@ -211,7 +215,7 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
   };
 
   const handleReview = async (taskId: number) => {
-    if (firestoreMode) {
+    if (supabaseMode) {
       setError('Express Team Lead review endpoint is unavailable in serverless mode.');
       return;
     }
@@ -232,8 +236,8 @@ export function TasksView({ company, refreshKey }: { company: Company; refreshKe
   };
 
   const updateStatus = async (taskId: number, status: Task['status']) => {
-    if (firestoreMode) {
-      setError('Status patching for Firestore tasks uses the Phase 4 workflow runner.');
+    if (supabaseMode) {
+      setError('Status patching for Supabase tasks uses the Phase 4 workflow runner.');
       return;
     }
     try {

@@ -8,30 +8,30 @@ import {
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
-import { auth, firebaseMeta } from '../../lib/firebase.ts';
+import { ensureAnonymousSession, isSupabaseConfigured, supabaseMeta } from '../../lib/supabase.ts';
 import {
   appendAuditLog,
   createOrSyncCompanyOrganization,
   createProject,
-  ensureUserProfile,
   getCompany,
-  requestApproval,
-  runFirestoreDiagnostics,
-  sendMessage,
-  subscribeAuditLogs,
-  subscribeMessages,
-  subscribeNotifications,
+  listAuditLogs,
+  listMessages,
+  listNotifications,
   markNotificationRead,
-  type FirebaseReadinessCheck,
-  type FirebaseReadinessReport,
-  type FsAuditLog,
-  type FsMessage,
-  type FsNotification,
-} from '../../lib/firestore/index.ts';
+  requestApproval,
+  runSupabaseDiagnostics,
+  sendMessage,
+  subscribeCompanyTable,
+  type SbAuditLog,
+  type SbMessage,
+  type SbNotification,
+  type SupabaseReadinessCheck,
+  type SupabaseReadinessReport,
+} from '../../lib/supabase/index.ts';
 import type { Company } from '../../types.ts';
 import { PrimaryButton, SecondaryButton } from '../ui.tsx';
 
-function badge(status: FirebaseReadinessCheck['status']) {
+function badge(status: SupabaseReadinessCheck['status']) {
   switch (status) {
     case 'ready':
       return (
@@ -63,30 +63,27 @@ function badge(status: FirebaseReadinessCheck['status']) {
   }
 }
 
-export function FirebaseReadinessPanel({ activeCompany }: { activeCompany?: Company | null }) {
-  const [report, setReport] = useState<FirebaseReadinessReport | null>(null);
+export function SupabaseReadinessPanel({ activeCompany }: { activeCompany?: Company | null }) {
+  const [report, setReport] = useState<SupabaseReadinessReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [testingWrite, setTestingWrite] = useState(false);
   const [syncedCompanyId, setSyncedCompanyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [liveAudit, setLiveAudit] = useState<FsAuditLog[]>([]);
-  const [liveMessages, setLiveMessages] = useState<FsMessage[]>([]);
-  const [liveNotifs, setLiveNotifs] = useState<FsNotification[]>([]);
+  const [liveAudit, setLiveAudit] = useState<SbAuditLog[]>([]);
+  const [liveMessages, setLiveMessages] = useState<SbMessage[]>([]);
+  const [liveNotifs, setLiveNotifs] = useState<SbNotification[]>([]);
 
-  const fsIdFromCompany = activeCompany && 'firestoreId' in activeCompany
-    ? (activeCompany as Company & { firestoreId?: string }).firestoreId
-    : undefined;
-  const targetCompanyId = activeCompany ? (fsIdFromCompany || `co_pg_${activeCompany.id}`) : null;
+  const targetCompanyId = activeCompany ? (activeCompany.supabaseId || `co_pg_${activeCompany.id}`) : null;
 
   const refresh = async () => {
     setLoading(true);
     setError(null);
     try {
-      const diag = await runFirestoreDiagnostics();
+      const diag = await runSupabaseDiagnostics();
       setReport(diag);
-      if (targetCompanyId && auth.currentUser) {
+      if (targetCompanyId && isSupabaseConfigured) {
         const doc = await getCompany(targetCompanyId).catch(() => null);
         setSyncedCompanyId(doc?.initialized ? doc.id : null);
       } else {
@@ -103,19 +100,29 @@ export function FirebaseReadinessPanel({ activeCompany }: { activeCompany?: Comp
     void refresh();
   }, [targetCompanyId]);
 
-  // Real-time listeners only when a Firestore company is initialized and user is signed in
   useEffect(() => {
-    const uid = auth.currentUser?.uid;
-    if (!syncedCompanyId || !uid) {
+    if (!syncedCompanyId || !isSupabaseConfigured) {
       setLiveAudit([]);
       setLiveMessages([]);
       setLiveNotifs([]);
       return;
     }
 
-    const unsubAudit = subscribeAuditLogs(syncedCompanyId, setLiveAudit, 10);
-    const unsubMsgs = subscribeMessages(syncedCompanyId, setLiveMessages, 8);
-    const unsubNotifs = subscribeNotifications(syncedCompanyId, uid, setLiveNotifs, 8);
+    const loadStreams = async () => {
+      const [aud, msg, not] = await Promise.all([
+        listAuditLogs(syncedCompanyId, 10).catch(() => []),
+        listMessages(syncedCompanyId, 8).catch(() => []),
+        listNotifications(syncedCompanyId, 8).catch(() => []),
+      ]);
+      setLiveAudit(aud);
+      setLiveMessages(msg);
+      setLiveNotifs(not);
+    };
+    void loadStreams();
+
+    const unsubAudit = subscribeCompanyTable(syncedCompanyId, 'activity_logs', () => void loadStreams());
+    const unsubMsgs = subscribeCompanyTable(syncedCompanyId, 'messages', () => void loadStreams());
+    const unsubNotifs = subscribeCompanyTable(syncedCompanyId, 'notifications', () => void loadStreams());
     return () => {
       unsubAudit();
       unsubMsgs();
@@ -124,14 +131,14 @@ export function FirebaseReadinessPanel({ activeCompany }: { activeCompany?: Comp
   }, [syncedCompanyId]);
 
   const handleSyncCompany = async () => {
-    if (!activeCompany || !auth.currentUser) return;
+    if (!activeCompany || !isSupabaseConfigured) return;
     setSyncing(true);
     setError(null);
     setNotice(null);
     try {
-      await ensureUserProfile(auth.currentUser);
-      const fsCompany = await createOrSyncCompanyOrganization({
-        id: `co_pg_${activeCompany.id}`,
+      await ensureAnonymousSession();
+      const sbCompany = await createOrSyncCompanyOrganization({
+        id: activeCompany.supabaseId || `co_pg_${activeCompany.id}`,
         name: activeCompany.name,
         industry: activeCompany.industry,
         description: activeCompany.description,
@@ -144,9 +151,9 @@ export function FirebaseReadinessPanel({ activeCompany }: { activeCompany?: Comp
         workflowStatus: activeCompany.workflowStatus,
         ceoStrategicPlan: activeCompany.ceoStrategicPlan,
       });
-      setSyncedCompanyId(fsCompany.id);
+      setSyncedCompanyId(sbCompany.id);
       setNotice(
-        `Synced "${activeCompany.name}" to Firestore (${fsCompany.id}) with CEO, 11 departments, leadership, and specialist agents.`,
+        `Synced "${activeCompany.name}" to Supabase (${sbCompany.id}) with CEO, 11 departments, leadership, and specialist agents.`,
       );
       await refresh();
     } catch (err) {
@@ -157,16 +164,17 @@ export function FirebaseReadinessPanel({ activeCompany }: { activeCompany?: Comp
   };
 
   const handleRunLiveWriteCheck = async () => {
-    if (!syncedCompanyId || !auth.currentUser) return;
+    if (!syncedCompanyId || !isSupabaseConfigured) return;
     setTestingWrite(true);
     setError(null);
     setNotice(null);
     try {
-      const displayName = auth.currentUser.displayName || auth.currentUser.email || 'Founder';
+      const session = await ensureAnonymousSession();
+      const displayName = session.user.email || 'Guest Founder';
       const prj = await createProject(syncedCompanyId, {
-        name: 'Firestore Verification Initiative',
-        description: 'Live verification project created via the Native Firebase Readiness Panel.',
-        techStack: 'Firebase Firestore + React + TypeScript',
+        name: 'Supabase Verification Initiative',
+        description: 'Live verification project created via the Supabase Readiness Panel.',
+        techStack: 'Supabase PostgreSQL + React + TypeScript',
         priority: 'medium',
       });
       await sendMessage(syncedCompanyId, {
@@ -175,26 +183,25 @@ export function FirebaseReadinessPanel({ activeCompany }: { activeCompany?: Comp
         receiverLabel: 'CEO Office',
         messageType: 'directive',
         priority: 'medium',
-        content: `Verified real-time Firestore persistence and security rules for project "${prj.name}".`,
+        content: `Verified real-time Supabase persistence and RLS policies for project "${prj.name}".`,
       });
       await requestApproval(syncedCompanyId, {
         requestedByType: 'agent',
         requestedByName: 'Elena Vance (CEO)',
         category: 'governance',
-        actionKey: `verify_${prj.id}`,
-        title: 'Confirm Firestore production readiness',
-        description: 'Agent-submitted approval verifying terminal-state locking and founder-only decisions.',
+        title: 'Confirm Supabase production readiness',
+        description: 'Agent-submitted approval verifying atomic founder-only decision RPC.',
       });
       await appendAuditLog(syncedCompanyId, {
         actorName: displayName,
         actorType: 'founder',
-        action: 'firebase.live_write_verified',
+        action: 'supabase.live_write_verified',
         entityType: 'project',
         entityId: prj.id,
-        details: 'Verified real-time Firestore write, project creation, messaging, approval queue, and audit log.',
+        details: 'Verified real-time Supabase write, project creation, messaging, approval queue, and audit log.',
         level: 'info',
       });
-      setNotice('Live Firestore verification succeeded: created project, message, pending approval, and immutable audit entry.');
+      setNotice('Live Supabase verification succeeded: created project, message, pending approval, and audit log entry.');
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -209,15 +216,10 @@ export function FirebaseReadinessPanel({ activeCompany }: { activeCompany?: Comp
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-indigo-600 dark:text-indigo-400 text-xs font-semibold">
             <Database className="w-4 h-4" />
-            <span>Native Firebase & Cloud Firestore Readiness</span>
+            <span>Supabase PostgreSQL, Auth & Realtime Readiness</span>
           </div>
           <p className="text-xs text-slate-500">
-            Project <span className="font-mono text-slate-700 dark:text-slate-300">{firebaseMeta.projectId}</span> · Database{' '}
-            <span className="font-mono text-slate-700 dark:text-slate-300">{firebaseMeta.firestoreDatabaseId}</span>
-          </p>
-          <p className="text-[11px] text-slate-500 font-mono">
-            Build <span className="text-slate-700 dark:text-slate-300">{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'}</span> ·{' '}
-            {typeof __BUILD_TIME__ !== 'undefined' ? __BUILD_TIME__.replace('T', ' ').slice(0, 19) + ' UTC' : 'local'}
+            Project Ref <span className="font-mono text-slate-700 dark:text-slate-300">{supabaseMeta.projectRef}</span>
           </p>
         </div>
 
@@ -227,9 +229,9 @@ export function FirebaseReadinessPanel({ activeCompany }: { activeCompany?: Comp
             Check readiness
           </SecondaryButton>
           {activeCompany && !syncedCompanyId && (
-            <PrimaryButton onClick={() => void handleSyncCompany()} disabled={syncing || !auth.currentUser}>
+            <PrimaryButton onClick={() => void handleSyncCompany()} disabled={syncing || !isSupabaseConfigured}>
               <ShieldCheck className="w-3.5 h-3.5" />
-              {syncing ? 'Syncing…' : 'Sync active company to Firestore'}
+              {syncing ? 'Syncing…' : 'Sync active company'}
             </PrimaryButton>
           )}
           {syncedCompanyId && (
@@ -291,19 +293,14 @@ export function FirebaseReadinessPanel({ activeCompany }: { activeCompany?: Comp
               </div>
             ))}
           </div>
-
-          <p className="text-[11px] text-slate-500 border-t border-slate-200 dark:border-slate-800 pt-3">
-            {report.planNotice}
-          </p>
         </>
       )}
 
-      {/* Real-time Firestore Stream Preview (when synced) */}
       {syncedCompanyId && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 border-t border-slate-200 dark:border-slate-800 pt-4">
           <div className="space-y-2">
             <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-              Live Firestore Messages ({liveMessages.length})
+              Live Messages ({liveMessages.length})
             </h4>
             <div className="space-y-1.5 max-h-48 overflow-y-auto">
               {liveMessages.length === 0 ? (
@@ -323,7 +320,7 @@ export function FirebaseReadinessPanel({ activeCompany }: { activeCompany?: Comp
 
           <div className="space-y-2">
             <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-              Live Immutable Audit Log ({liveAudit.length})
+              Live Audit Log ({liveAudit.length})
             </h4>
             <div className="space-y-1.5 max-h-48 overflow-y-auto">
               {liveAudit.length === 0 ? (

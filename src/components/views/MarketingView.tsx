@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Sparkles } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
 import type { Company, MarketingCampaign } from '../../types.ts';
 import {
   FieldLabel,
@@ -25,12 +25,12 @@ export function MarketingView({ company }: { company: Company }) {
   const [budget, setBudget] = useState('10000');
 
   const [error, setError] = useState<string | null>(null);
-  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+  const sbCompanyId = company.supabaseId;
 
   const load = async () => {
     setLoading(true);
     setError(null);
-    if (fsCompanyId) {
+    if (sbCompanyId) {
       setCampaigns([]);
       setLoading(false);
       return;
@@ -41,7 +41,7 @@ export function MarketingView({ company }: { company: Company }) {
       );
       setCampaigns(json.campaigns ?? []);
     } catch (err) {
-      if (!shouldFallbackToFirestoreClient(err)) {
+      if (!shouldFallbackToSupabaseClient(err)) {
         setError(err instanceof Error ? err.message : 'Unable to load marketing campaigns.');
       }
     } finally {
@@ -51,11 +51,11 @@ export function MarketingView({ company }: { company: Company }) {
 
   useEffect(() => {
     void load();
-  }, [company.id, fsCompanyId]);
+  }, [company.id, sbCompanyId]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (fsCompanyId) {
+    if (sbCompanyId) {
       setError('Marketing campaign persistence requires the Express backend in this version.');
       return;
     }

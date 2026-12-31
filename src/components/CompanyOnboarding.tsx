@@ -1,12 +1,12 @@
 import React, { useState } from 'react';
 import { Building2 } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../lib/apiClient.ts';
-import { auth } from '../lib/firebase.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../lib/apiClient.ts';
+import { ensureAnonymousSession } from '../lib/supabase.ts';
 import {
   createOrSyncCompanyOrganization,
-  mapFsCompanyToCompany,
+  mapSbCompanyToCompany,
   updateCompanyProfile,
-} from '../lib/firestore/index.ts';
+} from '../lib/supabase/index.ts';
 import type { Company } from '../types.ts';
 import { FieldLabel, PrimaryButton, SecondaryButton, inputClassName } from './ui.tsx';
 
@@ -64,11 +64,11 @@ export function CompanyOnboarding({
       if (payload.name.length < 2 || payload.industry.length < 2) {
         throw new Error('Company name and industry must be at least 2 characters.');
       }
-      if (!auth.currentUser) {
-        throw new Error('Please sign in with Firebase Authentication before creating a company.');
-      }
 
-      setStatusNote('Contacting backend service...');
+      setStatusNote('Verifying guest session...');
+      await ensureAnonymousSession();
+
+      setStatusNote('Checking backend API...');
       try {
         const res = await apiJsonRequest<{ company?: Company }>('/api/companies', {
           method: 'POST',
@@ -92,25 +92,19 @@ export function CompanyOnboarding({
           targetCustomers: created.targetCustomers,
           workflowStatus: created.workflowStatus,
         }).catch((err) =>
-          console.warn('Firestore company sync skipped:', err instanceof Error ? err.message : err),
+          console.warn('Supabase company sync skipped:', err instanceof Error ? err.message : err),
         );
         onCreated(created);
         return;
       } catch (apiErr) {
-        if (!shouldFallbackToFirestoreClient(apiErr)) {
+        if (!shouldFallbackToSupabaseClient(apiErr)) {
           throw apiErr;
         }
       }
 
-      // Serverless / Vercel path: persist full organization directly in Cloud Firestore under security rules
-      if (!auth.currentUser.emailVerified) {
-        throw new Error(
-          'Your email address must be verified before creating a company in Cloud Firestore. Use the verification banner above or sign in with Google.',
-        );
-      }
-
-      setStatusNote('Saving company, CEO, 11 departments, agents, and initial project to Cloud Firestore...');
-      const fsCompany = await createOrSyncCompanyOrganization({
+      // Serverless / Vercel path: persist full organization directly in Supabase PostgreSQL under RLS
+      setStatusNote('Saving company, CEO, 11 departments, agents, and initial project to Supabase...');
+      const sbCompany = await createOrSyncCompanyOrganization({
         name: payload.name,
         industry: payload.industry,
         description: payload.description,
@@ -124,7 +118,7 @@ export function CompanyOnboarding({
       });
 
       // Attempt real Gemini CEO strategic planning if server-side AI endpoint is configured
-      let finalCompany = fsCompany;
+      let finalCompany = sbCompany;
       try {
         setStatusNote('Requesting CEO strategic plan...');
         const planRes = await apiJsonRequest<{ output?: { strategicPlan?: string } }>('/api/ai/ceo-plan', {
@@ -142,16 +136,15 @@ export function CompanyOnboarding({
         });
         const planText = planRes.data?.output?.strategicPlan;
         if (planText) {
-          await updateCompanyProfile(fsCompany.id, { ceoStrategicPlan: planText });
-          finalCompany = { ...fsCompany, ceoStrategicPlan: planText };
+          await updateCompanyProfile(sbCompany.id, { ceoStrategicPlan: planText });
+          finalCompany = { ...sbCompany, ceoStrategicPlan: planText };
         }
       } catch (planErr) {
-        // Honest behavior: keep company safely created and note why CEO planning was skipped
         const reason = planErr instanceof Error ? planErr.message : 'CEO planning endpoint unavailable.';
         console.warn('[CompanyOnboarding] CEO strategic plan skipped:', reason);
       }
 
-      onCreated(mapFsCompanyToCompany(finalCompany));
+      onCreated(mapSbCompanyToCompany(finalCompany));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create company. Please try again.');
     } finally {
@@ -172,7 +165,7 @@ export function CompanyOnboarding({
             Establish your AI organization
           </h1>
           <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
-            Provide your business vision. AutoCompany will immediately provision your AI CEO, C-suite executives, 11 departments, team leads, and specialized employees.
+            Provide your business vision. AutoCompany will immediately provision your AI CEO, C-suite executives, 11 departments, team leads, and specialized employees in Supabase.
           </p>
         </div>
         <SecondaryButton onClick={fillExample} type="button">

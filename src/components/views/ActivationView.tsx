@@ -15,16 +15,16 @@ import {
 import {
   apiJsonRequest,
   apiJsonRequestWithRetry,
-  shouldFallbackToFirestoreClient,
+  shouldFallbackToSupabaseClient,
 } from '../../lib/apiClient.ts';
-import { auth } from '../../lib/firebase.ts';
+import { ensureAnonymousSession } from '../../lib/supabase.ts';
 import {
   appendAuditLog,
   appendExecutionLog,
   appendTestResult,
   createDynamicAgent,
   createIdempotentWorkflow,
-  createProject as fsCreateProject,
+  createProject as sbCreateProject,
   listAgents,
   listDepartments,
   listProjects,
@@ -34,15 +34,17 @@ import {
   recordUsage,
   requestApproval,
   saveArtifact,
+  saveReport,
   sendMessage,
   stableNumericId,
+  subscribeCompanyTable,
   updateWorkflowCheckpoint,
   upsertIdempotentTask,
   upsertWorkflowStep,
-  type FsAgent,
-  type FsDepartment,
-  type FsWorkflow,
-} from '../../lib/firestore/index.ts';
+  type SbAgent,
+  type SbDepartment,
+  type SbWorkflow,
+} from '../../lib/supabase/index.ts';
 import type {
   Agent,
   ChainRunTrace,
@@ -107,7 +109,7 @@ interface ResumableWorkflowSummary {
   workflowId: string;
   projectId: string;
   name: string;
-  status: FsWorkflow['status'];
+  status: SbWorkflow['status'];
   currentStage: string;
   errorMessage?: string;
   checkpoint?: SavedCheckpointPayload;
@@ -127,19 +129,19 @@ function safeParseCheckpoint(raw?: string): SavedCheckpointPayload | undefined {
 }
 
 function pickHierarchyActors(
-  fsDepts: FsDepartment[],
-  fsAgents: FsAgent[],
+  sbDepts: SbDepartment[],
+  sbAgents: SbAgent[],
   requestedDeptNumericId: string,
   preferredDeptName?: string,
 ) {
-  const ceo = fsAgents.find((a) => a.tier === 'ceo');
-  let dept: FsDepartment | undefined;
+  const ceo = sbAgents.find((a) => a.tier === 'ceo');
+  let dept: SbDepartment | undefined;
   if (requestedDeptNumericId) {
-    dept = fsDepts.find((d) => String(stableNumericId(d.id)) === requestedDeptNumericId);
+    dept = sbDepts.find((d) => String(stableNumericId(d.id)) === requestedDeptNumericId);
   }
   if (!dept && preferredDeptName) {
     const lower = preferredDeptName.toLowerCase();
-    dept = fsDepts.find(
+    dept = sbDepts.find(
       (d) =>
         d.name.toLowerCase() === lower ||
         d.name.toLowerCase().includes(lower) ||
@@ -147,11 +149,11 @@ function pickHierarchyActors(
         d.code.toLowerCase() === lower,
     );
   }
-  dept = dept || fsDepts[0];
+  dept = dept || sbDepts[0];
   if (!dept) {
-    throw new Error('No departments found in Cloud Firestore for this company. Re-initialize or verify departments first.');
+    throw new Error('No departments found in Supabase for this company. Re-initialize or verify departments first.');
   }
-  const deptAgents = fsAgents.filter((a) => a.departmentId === dept!.id);
+  const deptAgents = sbAgents.filter((a) => a.departmentId === dept!.id);
   const head =
     deptAgents.find((a) => a.id === dept!.headAgentId) ||
     deptAgents.find((a) => a.tier === 'head' || a.tier === 'executive') ||
@@ -185,8 +187,8 @@ export function ActivationView({
   onNavigate: (view: ViewKey) => void;
 }) {
   const [departments, setDepartments] = useState<Department[]>([]);
-  const [fsDeptsCache, setFsDeptsCache] = useState<FsDepartment[]>([]);
-  const [fsAgentsCache, setFsAgentsCache] = useState<FsAgent[]>([]);
+  const [sbDeptsCache, setSbDeptsCache] = useState<SbDepartment[]>([]);
+  const [sbAgentsCache, setSbAgentsCache] = useState<SbAgent[]>([]);
   const [limitsData, setLimitsData] = useState<WorkflowLimitsSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -213,19 +215,19 @@ export function ActivationView({
   const [repairing, setRepairing] = useState(false);
   const [repairMessage, setRepairMessage] = useState<string | null>(null);
 
-  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
-  const [firestoreMode, setFirestoreMode] = useState(Boolean(fsCompanyId));
+  const sbCompanyId = company.supabaseId;
+  const [supabaseMode, setSupabaseMode] = useState(Boolean(sbCompanyId));
 
-  const loadFromFirestore = async (targetFsId: string) => {
-    const [fsDepts, fsAgents, fsProjects] = await Promise.all([
-      listDepartments(targetFsId, 50),
-      listAgents(targetFsId, 120),
-      listProjects(targetFsId, 15).catch(() => []),
+  const loadFromSupabase = async (targetSbId: string) => {
+    const [sbDepts, sbAgents, sbProjects] = await Promise.all([
+      listDepartments(targetSbId, 50),
+      listAgents(targetSbId, 120),
+      listProjects(targetSbId, 15).catch(() => []),
     ]);
-    setFsDeptsCache(fsDepts);
-    setFsAgentsCache(fsAgents);
+    setSbDeptsCache(sbDepts);
+    setSbAgentsCache(sbAgents);
 
-    const mapped: Department[] = fsDepts.map((d) => ({
+    const mapped: Department[] = sbDepts.map((d) => ({
       id: stableNumericId(d.id),
       companyId: company.id,
       name: d.name,
@@ -245,9 +247,9 @@ export function ActivationView({
     const recentExecs: WorkflowLimitsSnapshot['recentExecutions'] = [];
     const resumables: ResumableWorkflowSummary[] = [];
 
-    const primaryProject = fsProjects[0];
+    const primaryProject = sbProjects[0];
     if (primaryProject) {
-      const wfs = await listWorkflowsForProject(targetFsId, primaryProject.id, 10).catch(() => []);
+      const wfs = await listWorkflowsForProject(targetSbId, primaryProject.id, 10).catch(() => []);
       for (const wf of wfs) {
         const cp = safeParseCheckpoint(wf.checkpoint);
         if (cp) {
@@ -261,19 +263,19 @@ export function ActivationView({
             checkpoint: cp,
           });
         }
-        const steps = await listWorkflowSteps(targetFsId, primaryProject.id, wf.id, 12).catch(() => []);
+        const steps = await listWorkflowSteps(targetSbId, primaryProject.id, wf.id, 12).catch(() => []);
         for (const st of steps) {
           recentExecs.push({
             id: stableNumericId(st.id),
             agentName: st.assignedAgent || 'Agent',
             workflowName: st.stepKey,
             status: st.status === 'review' ? 'running' : st.status === 'paused' || st.status === 'cancelled' ? 'failed' : st.status,
-            durationMs: null,
+            durationMs: st.durationMs ?? null,
             retryCount: Math.max(0, st.attemptCount - 1),
             inputSummary: wf.name,
             outputSummary: st.checkpoint ? st.checkpoint.slice(0, 140) : null,
             errorMessage: st.errorMessage ?? null,
-            createdAt: new Date().toISOString(),
+            createdAt: st.createdAt || new Date().toISOString(),
           });
         }
       }
@@ -281,11 +283,11 @@ export function ActivationView({
 
     setSavedWorkflows(resumables.slice(0, 5));
     setLimitsData({
-      departmentCount: fsDepts.length,
+      departmentCount: sbDepts.length,
       standardDepartmentTarget: 11,
       missingStandardDepartments: [],
-      agentCount: fsAgents.length,
-      busyAgentCount: fsAgents.filter((a) => a.status === 'busy').length,
+      agentCount: sbAgents.length,
+      busyAgentCount: sbAgents.filter((a) => a.status === 'busy').length,
       limits: {
         maxChainHops: 9,
         maxRevisions: 1,
@@ -294,15 +296,15 @@ export function ActivationView({
       },
       recentExecutions: recentExecs.slice(0, 16),
     });
-    setFirestoreMode(true);
+    setSupabaseMode(true);
   };
 
   const load = async () => {
     setLoading(true);
     setChainError(null);
     try {
-      if (fsCompanyId) {
-        await loadFromFirestore(fsCompanyId);
+      if (sbCompanyId) {
+        await loadFromSupabase(sbCompanyId);
         return;
       }
       const [dRes, lRes] = await Promise.all([
@@ -315,14 +317,14 @@ export function ActivationView({
         setHireDeptId(String(list[0].id));
       }
       setLimitsData(lRes.data);
-      setFirestoreMode(false);
+      setSupabaseMode(false);
     } catch (err) {
-      if (shouldFallbackToFirestoreClient(err) && fsCompanyId) {
+      if (shouldFallbackToSupabaseClient(err) && sbCompanyId) {
         try {
-          await loadFromFirestore(fsCompanyId);
+          await loadFromSupabase(sbCompanyId);
           return;
-        } catch (fsErr) {
-          setChainError(fsErr instanceof Error ? fsErr.message : 'Unable to load departments from Firestore.');
+        } catch (sbErr) {
+          setChainError(sbErr instanceof Error ? sbErr.message : 'Unable to load departments from Supabase.');
           return;
         }
       }
@@ -334,17 +336,23 @@ export function ActivationView({
 
   useEffect(() => {
     void load();
-  }, [company.id, fsCompanyId, refreshKey]);
+  }, [company.id, sbCompanyId, refreshKey]);
 
-  const executeFirestoreChain = async (options?: {
+  useEffect(() => {
+    if (!sbCompanyId) return;
+    return subscribeCompanyTable(sbCompanyId, 'workflow_steps', () => void loadFromSupabase(sbCompanyId));
+  }, [sbCompanyId]);
+
+  const executeSupabaseChain = async (options?: {
     resumeWorkflow?: ResumableWorkflowSummary;
   }) => {
-    const targetFsId = fsCompanyId;
-    if (!targetFsId) throw new Error('Firestore company ID is missing.');
-    if (!auth.currentUser) throw new Error('Please sign in with Google before running AI agents.');
-    if (!auth.currentUser.emailVerified) {
-      throw new Error('Please verify your email address before saving agent workflows to Cloud Firestore.');
-    }
+    const targetSbId = sbCompanyId;
+    if (!targetSbId) throw new Error('Supabase company ID is missing.');
+    const session = await ensureAnonymousSession();
+    const actorDisplayName =
+      (typeof session.user.user_metadata?.display_name === 'string' && session.user.user_metadata.display_name) ||
+      session.user.email ||
+      'Founder';
 
     const resume = options?.resumeWorkflow;
     const effectiveDirective = (resume?.checkpoint?.directive || directive).trim();
@@ -355,16 +363,16 @@ export function ActivationView({
     controlRef.current = 'run';
     setRunningChain(true);
     setChainError(null);
-    setActiveStageNote('Initializing checkpointed workflow in Cloud Firestore...');
+    setActiveStageNote('Initializing checkpointed workflow in Supabase...');
 
     const startedAt = Date.now();
     let projectId = resume?.projectId || '';
     if (!projectId) {
-      const existingProjects = await listProjects(targetFsId, 5).catch(() => []);
+      const existingProjects = await listProjects(targetSbId, 5).catch(() => []);
       if (existingProjects.length > 0) {
         projectId = existingProjects[0].id;
       } else {
-        const created = await fsCreateProject(targetFsId, {
+        const created = await sbCreateProject(targetSbId, {
           name: `${company.name} — Autonomous Operations`,
           description: effectiveDirective,
           priority: 'high',
@@ -396,7 +404,7 @@ export function ActivationView({
             {
               hop: 0,
               stage: 'founder_directive',
-              actorName: auth.currentUser.displayName || 'Founder',
+              actorName: actorDisplayName,
               actorRole: 'Founder',
               targetName: 'Elena Vance (CEO)',
               summary: effectiveDirective,
@@ -411,7 +419,7 @@ export function ActivationView({
         };
 
     const serializeCheckpoint = () => {
-      // Keep checkpoint compact under Firestore 8000-char rule bound
+      // Keep checkpoint compact under PostgreSQL 8000-char CHECK bound
       const compact: SavedCheckpointPayload = {
         directive: cp.directive.slice(0, 600),
         departmentId: cp.departmentId,
@@ -448,18 +456,18 @@ export function ActivationView({
       return JSON.stringify(compact).slice(0, 7800);
     };
 
-    await createIdempotentWorkflow(targetFsId, projectId, {
+    await createIdempotentWorkflow(targetSbId, projectId, {
       id: workflowId,
       name: `Chain: ${effectiveDirective.slice(0, 72)}`,
       currentStage: 'ceo_delegation',
       checkpoint: serializeCheckpoint(),
     });
 
-    const fsDepts = fsDeptsCache.length > 0 ? fsDeptsCache : await listDepartments(targetFsId, 50);
-    const fsAgents = fsAgentsCache.length > 0 ? fsAgentsCache : await listAgents(targetFsId, 120);
+    const sbDepts = sbDeptsCache.length > 0 ? sbDeptsCache : await listDepartments(targetSbId, 50);
+    const sbAgents = sbAgentsCache.length > 0 ? sbAgentsCache : await listAgents(targetSbId, 120);
     let actors = pickHierarchyActors(
-      fsDepts,
-      fsAgents,
+      sbDepts,
+      sbAgents,
       cp.departmentId,
       cp.departmentName || undefined,
     );
@@ -480,13 +488,13 @@ export function ActivationView({
     ): Promise<Record<string, unknown> | null> => {
       if (controlRef.current !== 'run') {
         const nextStatus = controlRef.current === 'pause' ? 'paused' : 'cancelled';
-        await updateWorkflowCheckpoint(targetFsId, projectId, workflowId, {
+        await updateWorkflowCheckpoint(targetSbId, projectId, workflowId, {
           status: nextStatus,
           currentStage: stepKey,
           checkpoint: serializeCheckpoint(),
           errorMessage: `Workflow ${nextStatus} by Founder before ${stepKey}.`,
         });
-        setChainError(`Workflow ${nextStatus}. Saved progress remains in Cloud Firestore and can be resumed.`);
+        setChainError(`Workflow ${nextStatus}. Saved progress remains in Supabase and can be resumed.`);
         return null;
       }
 
@@ -495,13 +503,14 @@ export function ActivationView({
       }
 
       setActiveStageNote(`Hop ${hop}: ${STAGE_LABELS[stepKey]} — ${actorName} → ${targetName}`);
-      await updateWorkflowCheckpoint(targetFsId, projectId, workflowId, {
+      await updateWorkflowCheckpoint(targetSbId, projectId, workflowId, {
         status: 'running',
         currentStage: stepKey,
         checkpoint: serializeCheckpoint(),
       });
-      await upsertWorkflowStep(targetFsId, projectId, workflowId, {
+      await upsertWorkflowStep(targetSbId, projectId, workflowId, {
         stepKey,
+        stepOrder: hop,
         assignedAgent: actorName,
         status: 'running',
         attemptCount: 1,
@@ -524,7 +533,7 @@ export function ActivationView({
               companyName: company.name,
               industry: company.industry,
               departmentName: actors.dept.name,
-              availableDepartments: fsDepts.map((d) => d.name),
+              availableDepartments: sbDepts.map((d) => d.name),
               actorName,
               actorRole,
               targetName,
@@ -567,21 +576,24 @@ export function ActivationView({
         };
         cp.steps = [...cp.steps.filter((s) => s.stage !== stepKey), stepRecord];
 
-        await upsertWorkflowStep(targetFsId, projectId, workflowId, {
+        await upsertWorkflowStep(targetSbId, projectId, workflowId, {
           stepKey,
+          stepOrder: hop,
           assignedAgent: actorName,
           status: 'completed',
           attemptCount: 1,
           checkpoint: summary.slice(0, 500),
+          outputJson: out,
+          durationMs: data.durationMs,
         });
-        await appendExecutionLog(targetFsId, projectId, {
+        await appendExecutionLog(targetSbId, projectId, {
           stage: stepKey,
           actorName,
           level: 'info',
           message: summary,
           durationMs: data.durationMs,
         });
-        await sendMessage(targetFsId, {
+        await sendMessage(targetSbId, {
           channel: 'executive',
           senderName: actorName,
           receiverLabel: targetName,
@@ -594,14 +606,13 @@ export function ActivationView({
           priority: 'high',
           content: preview ? `${summary}\n\n${preview}`.slice(0, 7500) : summary,
         });
-        await recordUsage(targetFsId, {
+        await recordUsage(targetSbId, {
           category: 'ai_call',
           model: data.model,
           operation: stepKey,
           status: 'ok',
         });
 
-        // Update live trace progressively
         setTrace({
           companyId: company.id,
           directive: cp.directive,
@@ -627,20 +638,21 @@ export function ActivationView({
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         cp.failedStep = stepKey;
-        await upsertWorkflowStep(targetFsId, projectId, workflowId, {
+        await upsertWorkflowStep(targetSbId, projectId, workflowId, {
           stepKey,
+          stepOrder: hop,
           assignedAgent: actorName,
           status: 'failed',
           attemptCount: 1,
           errorMessage: msg.slice(0, 1500),
         });
-        await updateWorkflowCheckpoint(targetFsId, projectId, workflowId, {
+        await updateWorkflowCheckpoint(targetSbId, projectId, workflowId, {
           status: 'failed',
           currentStage: stepKey,
           checkpoint: serializeCheckpoint(),
           errorMessage: msg.slice(0, 1500),
         });
-        await appendExecutionLog(targetFsId, projectId, {
+        await appendExecutionLog(targetSbId, projectId, {
           stage: stepKey,
           actorName,
           level: 'error',
@@ -651,7 +663,6 @@ export function ActivationView({
     };
 
     try {
-      // Hop 1: CEO Delegation
       const ceoOut = await runStep(
         'ceo_delegation',
         1,
@@ -663,13 +674,13 @@ export function ActivationView({
 
       const selectedDept = typeof ceoOut.selectedDepartment === 'string' ? ceoOut.selectedDepartment : actors.dept.name;
       if (!cp.departmentId) {
-        actors = pickHierarchyActors(fsDepts, fsAgents, '', selectedDept);
+        actors = pickHierarchyActors(sbDepts, sbAgents, '', selectedDept);
       }
       cp.departmentName = actors.dept.name;
       cp.departmentCode = actors.dept.code;
 
       if (ceoOut.needsFounderApproval && !cp.approvalCreated) {
-        await requestApproval(targetFsId, {
+        await requestApproval(targetSbId, {
           requestedByType: 'agent',
           requestedByName: actors.ceoName,
           category: 'strategic_directive',
@@ -681,7 +692,6 @@ export function ActivationView({
         cp.approvalCreated = true;
       }
 
-      // Hop 2: Department Head Breakdown
       const headOut = await runStep(
         'department_head_breakdown',
         2,
@@ -691,7 +701,6 @@ export function ActivationView({
       );
       if (!headOut) return;
 
-      // Hop 3: Team Lead Assignment
       const leadOut = await runStep(
         'team_lead_assignment',
         3,
@@ -704,7 +713,7 @@ export function ActivationView({
       const idempotentTaskId = `${workflowId}_task`;
       const taskTitle =
         typeof leadOut.taskTitle === 'string' ? leadOut.taskTitle : `${actors.dept.name} Execution Deliverable`;
-      await upsertIdempotentTask(targetFsId, projectId, idempotentTaskId, {
+      await upsertIdempotentTask(targetSbId, projectId, idempotentTaskId, {
         title: taskTitle,
         description: typeof leadOut.taskBrief === 'string' ? leadOut.taskBrief : cp.directive,
         departmentId: actors.dept.id,
@@ -713,7 +722,6 @@ export function ActivationView({
         attemptCount: 1,
       });
 
-      // Hop 4: AI Employee Execution
       const empOut = await runStep(
         'employee_execution',
         4,
@@ -724,7 +732,7 @@ export function ActivationView({
       if (!empOut) return;
 
       if (empOut.needsHumanApproval && !cp.approvalCreated) {
-        await requestApproval(targetFsId, {
+        await requestApproval(targetSbId, {
           requestedByType: 'agent',
           requestedByName: actors.employeeName,
           category: 'external_action',
@@ -736,7 +744,7 @@ export function ActivationView({
         cp.approvalCreated = true;
       }
 
-      await upsertIdempotentTask(targetFsId, projectId, idempotentTaskId, {
+      await upsertIdempotentTask(targetSbId, projectId, idempotentTaskId, {
         title: taskTitle,
         departmentId: actors.dept.id,
         assigneeAgentId: actors.employeeId,
@@ -745,7 +753,6 @@ export function ActivationView({
         attemptCount: 1,
       });
 
-      // Hop 5: Team Lead Quality Review
       const reviewOut = await runStep(
         'team_lead_review',
         5,
@@ -758,7 +765,7 @@ export function ActivationView({
       const verdict = typeof reviewOut.verdict === 'string' ? reviewOut.verdict : 'approved';
       cp.reviewVerdict = verdict;
 
-      await appendTestResult(targetFsId, projectId, {
+      await appendTestResult(targetSbId, projectId, {
         suiteName: `${actors.dept.name} Team Lead Quality Review`,
         runType: 'integration',
         status: verdict === 'approved' ? 'passed' : 'failed',
@@ -769,7 +776,6 @@ export function ActivationView({
 
       let finalDeliverable = typeof empOut.deliverable === 'string' ? empOut.deliverable : String(empOut.summary ?? '');
 
-      // Hop 6: Conditional Bounded Revision (max 1)
       if (verdict === 'changes_requested' && cp.revisionCount < 1) {
         cp.revisionCount = 1;
         const revOut = await runStep(
@@ -786,7 +792,7 @@ export function ActivationView({
         finalDeliverable = typeof revOut.deliverable === 'string' ? revOut.deliverable : finalDeliverable;
       }
 
-      await upsertIdempotentTask(targetFsId, projectId, idempotentTaskId, {
+      await upsertIdempotentTask(targetSbId, projectId, idempotentTaskId, {
         title: taskTitle,
         departmentId: actors.dept.id,
         assigneeAgentId: actors.employeeId,
@@ -796,7 +802,7 @@ export function ActivationView({
         attemptCount: 1 + cp.revisionCount,
       });
 
-      await saveArtifact(targetFsId, projectId, {
+      await saveArtifact(targetSbId, projectId, {
         id: `${workflowId}_deliverable`,
         title: taskTitle,
         artifactType: 'document',
@@ -805,7 +811,6 @@ export function ActivationView({
         createdByName: actors.employeeName,
       });
 
-      // Hop 7: Department Report
       const deptRepOut = await runStep(
         'department_report',
         7,
@@ -815,16 +820,27 @@ export function ActivationView({
       );
       if (!deptRepOut) return;
 
-      await saveArtifact(targetFsId, projectId, {
+      const deptReportText =
+        typeof deptRepOut.reportMarkdown === 'string' ? deptRepOut.reportMarkdown : String(deptRepOut.summary ?? '');
+      await saveArtifact(targetSbId, projectId, {
         id: `${workflowId}_dept_report`,
         title: `${actors.dept.name} Report`,
         artifactType: 'report',
         path: `reports/${actors.dept.code.toLowerCase()}-${workflowId}.md`,
-        content: typeof deptRepOut.reportMarkdown === 'string' ? deptRepOut.reportMarkdown : String(deptRepOut.summary ?? ''),
+        content: deptReportText,
         createdByName: actors.headName,
       });
+      await saveReport(targetSbId, {
+        id: `${workflowId}_dept_rpt`,
+        departmentId: actors.dept.id,
+        projectId,
+        reportType: 'department',
+        title: `${actors.dept.name} Operational Report`,
+        summary: typeof deptRepOut.summary === 'string' ? deptRepOut.summary : '',
+        contentMarkdown: deptReportText,
+        authorName: actors.headName,
+      });
 
-      // Hop 8: CEO Synthesis → Founder
       const ceoSynthOut = await runStep(
         'ceo_synthesis',
         8,
@@ -839,7 +855,7 @@ export function ActivationView({
           ? ceoSynthOut.executiveReport
           : String(ceoSynthOut.summary ?? '');
 
-      await saveArtifact(targetFsId, projectId, {
+      await saveArtifact(targetSbId, projectId, {
         id: `${workflowId}_ceo_report`,
         title: `CEO Executive Synthesis`,
         artifactType: 'report',
@@ -847,8 +863,17 @@ export function ActivationView({
         content: execReport,
         createdByName: actors.ceoName,
       });
+      await saveReport(targetSbId, {
+        id: `${workflowId}_ceo_rpt`,
+        projectId,
+        reportType: 'executive',
+        title: `CEO Executive Synthesis: ${taskTitle.slice(0, 72)}`,
+        summary: typeof ceoSynthOut.summary === 'string' ? ceoSynthOut.summary : '',
+        contentMarkdown: execReport,
+        authorName: actors.ceoName,
+      });
 
-      await recordDecision(targetFsId, {
+      await recordDecision(targetSbId, {
         title: `Completed hierarchy workflow: ${cp.directive.slice(0, 100)}`,
         rationale: typeof ceoSynthOut.summary === 'string' ? ceoSynthOut.summary : execReport.slice(0, 500),
         decidedByName: actors.ceoName,
@@ -857,7 +882,7 @@ export function ActivationView({
       });
 
       if (ceoSynthOut.needsFounderApproval && !cp.approvalCreated) {
-        await requestApproval(targetFsId, {
+        await requestApproval(targetSbId, {
           requestedByType: 'agent',
           requestedByName: actors.ceoName,
           category: 'executive_decision',
@@ -869,13 +894,13 @@ export function ActivationView({
         cp.approvalCreated = true;
       }
 
-      await updateWorkflowCheckpoint(targetFsId, projectId, workflowId, {
+      await updateWorkflowCheckpoint(targetSbId, projectId, workflowId, {
         status: 'completed',
         currentStage: 'ceo_synthesis',
         checkpoint: serializeCheckpoint(),
       });
-      await appendAuditLog(targetFsId, {
-        actorName: auth.currentUser.displayName || 'Founder',
+      await appendAuditLog(targetSbId, {
+        actorName: actorDisplayName,
         actorType: 'founder',
         action: 'chain_of_command.completed',
         entityType: 'workflow',
@@ -900,7 +925,7 @@ export function ActivationView({
         totalDurationMs: Date.now() - startedAt,
         taskId: stableNumericId(idempotentTaskId),
         taskStatus: verdict === 'blocked' ? 'blocked' : 'completed',
-        reportId: stableNumericId(`${workflowId}_ceo_report`),
+        reportId: stableNumericId(`${workflowId}_ceo_rpt`),
         approvalId: cp.approvalCreated ? 1 : null,
         steps: [...cp.steps],
       });
@@ -914,9 +939,9 @@ export function ActivationView({
 
   const handleRunChain = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (firestoreMode) {
+    if (supabaseMode) {
       try {
-        await executeFirestoreChain();
+        await executeSupabaseChain();
       } catch (err) {
         setChainError(err instanceof Error ? err.message : 'Unable to execute chain workflow.');
         await load().catch(() => {});
@@ -954,7 +979,7 @@ export function ActivationView({
 
   const handleResumeWorkflow = async (wf: ResumableWorkflowSummary) => {
     try {
-      await executeFirestoreChain({ resumeWorkflow: wf });
+      await executeSupabaseChain({ resumeWorkflow: wf });
     } catch (err) {
       setChainError(err instanceof Error ? err.message : 'Unable to resume workflow from checkpoint.');
       await load().catch(() => {});
@@ -968,9 +993,9 @@ export function ActivationView({
     setHireError(null);
     setHireResult(null);
     try {
-      if (firestoreMode && fsCompanyId) {
-        const fsDept = fsDeptsCache.find((d) => String(stableNumericId(d.id)) === hireDeptId);
-        if (!fsDept) throw new Error('Selected department was not found in Firestore.');
+      if (supabaseMode && sbCompanyId) {
+        const sbDept = sbDeptsCache.find((d) => String(stableNumericId(d.id)) === hireDeptId);
+        if (!sbDept) throw new Error('Selected department was not found in Supabase.');
         const { data } = await apiJsonRequest<{
           rationale: string;
           durationMs: number;
@@ -987,17 +1012,17 @@ export function ActivationView({
           body: JSON.stringify({
             companyName: company.name,
             industry: company.industry,
-            departmentName: fsDept.name,
-            departmentObjectives: fsDept.objectives || fsDept.description,
+            departmentName: sbDept.name,
+            departmentObjectives: sbDept.objectives || sbDept.description,
             count: hireCount,
             focusArea: focusArea.trim() || undefined,
           }),
         });
         const createdAgents: Agent[] = [];
         for (const emp of data.employees ?? []) {
-          const saved = await createDynamicAgent(fsCompanyId, {
-            departmentId: fsDept.id,
-            managerAgentId: fsDept.teamLeadAgentId || fsDept.headAgentId,
+          const saved = await createDynamicAgent(sbCompanyId, {
+            departmentId: sbDept.id,
+            managerAgentId: sbDept.teamLeadAgentId || sbDept.headAgentId,
             name: emp.name,
             designation: emp.designation,
             responsibilities: emp.responsibilities,
@@ -1007,7 +1032,7 @@ export function ActivationView({
           createdAgents.push({
             id: stableNumericId(saved.id),
             companyId: company.id,
-            departmentId: stableNumericId(fsDept.id),
+            departmentId: stableNumericId(sbDept.id),
             employeeCode: saved.employeeCode,
             name: saved.name,
             designation: saved.designation,
@@ -1058,14 +1083,14 @@ export function ActivationView({
   };
 
   const handleRepairDepartments = async () => {
-    if (firestoreMode && fsCompanyId) {
+    if (supabaseMode && sbCompanyId) {
       setRepairing(true);
       setRepairMessage(null);
       try {
-        await loadFromFirestore(fsCompanyId);
-        setRepairMessage(`Verified ${departments.length} department(s) directly in Cloud Firestore.`);
+        await loadFromSupabase(sbCompanyId);
+        setRepairMessage(`Verified ${departments.length} department(s) directly in Supabase.`);
       } catch (err) {
-        setRepairMessage(err instanceof Error ? err.message : 'Failed to verify departments in Firestore');
+        setRepairMessage(err instanceof Error ? err.message : 'Failed to verify departments in Supabase');
       } finally {
         setRepairing(false);
       }
@@ -1159,7 +1184,7 @@ export function ActivationView({
             {Math.round((limitsData?.limits.maxAgentTimeoutMs ?? 48000) / 1000)}s · 2 retries
           </div>
           <div className="mt-1 text-xs text-slate-500">
-            {firestoreMode ? 'Active-session checkpointed (Firestore)' : 'Exponential backoff, no mock fallbacks'}
+            {supabaseMode ? 'Checkpointed in Supabase (pause/resume)' : 'Exponential backoff, no mock fallbacks'}
           </div>
         </div>
       </section>
@@ -1173,7 +1198,7 @@ export function ActivationView({
               Chain-of-Command Live Execution
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 max-w-3xl">
-              Executes sequentially via bounded Gemini steps: Founder → CEO → Department Head → Team Lead → AI Employee → Team Lead Review (max 1 revision) → Department Report → CEO Synthesis. Every checkpoint, task, communication, and report is persisted in {firestoreMode ? 'Cloud Firestore (active-session execution with pause/resume)' : 'PostgreSQL'}.
+              Executes sequentially via bounded Gemini steps: Founder → CEO → Department Head → Team Lead → AI Employee → Team Lead Review (max 1 revision) → Department Report → CEO Synthesis. Every checkpoint, task, communication, and report is persisted in {supabaseMode ? 'Supabase PostgreSQL (realtime + pause/resume)' : 'PostgreSQL'}.
             </p>
           </div>
           <div className="text-xs text-slate-500 flex items-center gap-1.5">
@@ -1225,7 +1250,7 @@ export function ActivationView({
               </select>
             </div>
             <div className="flex items-center gap-2">
-              {runningChain && firestoreMode && (
+              {runningChain && supabaseMode && (
                 <>
                   <SecondaryButton type="button" onClick={() => handleControl('pause')}>
                     <Pause className="w-3.5 h-3.5" />
@@ -1256,7 +1281,7 @@ export function ActivationView({
           </div>
         )}
 
-        {resumable.length > 0 && firestoreMode && (
+        {resumable.length > 0 && supabaseMode && (
           <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3.5 space-y-2">
             <div className="text-xs font-semibold text-amber-800 dark:text-amber-300">
               Saved checkpoints ready to resume or retry
@@ -1461,7 +1486,7 @@ export function ActivationView({
 
           <div className="text-xs text-slate-600 dark:text-slate-300 space-y-2">
             <div className="flex items-center justify-between py-1.5 border-b border-slate-200 dark:border-slate-800">
-              <span>Current departments in {firestoreMode ? 'Cloud Firestore' : 'PostgreSQL'}</span>
+              <span>Current departments in {supabaseMode ? 'Supabase PostgreSQL' : 'PostgreSQL'}</span>
               <span className="font-mono tabular-nums font-medium">{limitsData?.departmentCount ?? 0}</span>
             </div>
             <div className="flex items-center justify-between py-1.5 border-b border-slate-200 dark:border-slate-800">

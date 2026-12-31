@@ -1,24 +1,14 @@
 import { useEffect, useState } from 'react';
-import { collection, getDocs, limit, query } from 'firebase/firestore';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
-import { db } from '../../lib/firebase.ts';
-import { stableNumericId, type FsAuditLog } from '../../lib/firestore/index.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
+import { listAuditLogs, stableNumericId, subscribeCompanyTable } from '../../lib/supabase/index.ts';
 import type { ActivityLog, AgentExecution, Company } from '../../types.ts';
 import { LoadingRows, PageHeader, StatusText } from '../ui.tsx';
 
-function getFsId(company: Company): string | null {
-  const id = (company as Company & { firestoreId?: string }).firestoreId;
-  return typeof id === 'string' && id.trim() ? id.trim() : null;
+function getSbId(company: Company): string | null {
+  return typeof company.supabaseId === 'string' && company.supabaseId.trim() ? company.supabaseId.trim() : null;
 }
 
 function toIso(ts: unknown): string {
-  if (ts && typeof ts === 'object' && 'toDate' in ts && typeof (ts as { toDate?: unknown }).toDate === 'function') {
-    try {
-      return (ts as { toDate: () => Date }).toDate().toISOString();
-    } catch {
-      return new Date().toISOString();
-    }
-  }
   return typeof ts === 'string' && ts ? ts : new Date().toISOString();
 }
 
@@ -28,33 +18,30 @@ export function ActivityLogsView({ company }: { company: Company }) {
   const [executions, setExecutions] = useState<AgentExecution[]>([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    const loadFromFirestore = async (fsId: string) => {
-      const snap = await getDocs(query(collection(db, `companies/${fsId}/audit_logs`), limit(50)));
-      setLogs(
-        snap.docs.map((d) => {
-          const l = d.data() as FsAuditLog;
-          return {
-            id: stableNumericId(l.id),
-            actorType: l.actorType,
-            actorName: l.actorName,
-            action: l.action,
-            entityType: l.entityType,
-            details: l.details || '',
-            level: l.level,
-            createdAt: toIso(l.createdAt),
-          };
-        }),
-      );
-      setExecutions([]);
-    };
+  const loadFromSupabase = async (sbId: string) => {
+    const items = await listAuditLogs(sbId, 60);
+    setLogs(
+      items.map((l) => ({
+        id: stableNumericId(l.id),
+        actorType: l.actorType,
+        actorName: l.actorName,
+        action: l.action,
+        entityType: l.entityType,
+        details: l.details || '',
+        level: l.level,
+        createdAt: toIso(l.createdAt),
+      })),
+    );
+    setExecutions([]);
+  };
 
+  useEffect(() => {
     const load = async () => {
       setLoading(true);
-      const fsId = getFsId(company);
+      const sbId = getSbId(company);
       try {
-        if (fsId) {
-          await loadFromFirestore(fsId);
+        if (sbId) {
+          await loadFromSupabase(sbId);
           return;
         }
         const res = await apiJsonRequest<{ logs?: ActivityLog[]; executions?: AgentExecution[] }>(
@@ -63,15 +50,21 @@ export function ActivityLogsView({ company }: { company: Company }) {
         setLogs(res.data.logs ?? []);
         setExecutions(res.data.executions ?? []);
       } catch (err) {
-        if (shouldFallbackToFirestoreClient(err) && fsId) {
-          await loadFromFirestore(fsId);
+        if (shouldFallbackToSupabaseClient(err) && sbId) {
+          await loadFromSupabase(sbId);
         }
       } finally {
         setLoading(false);
       }
     };
     void load();
-  }, [company.id]);
+  }, [company.id, company.supabaseId]);
+
+  useEffect(() => {
+    const sbId = getSbId(company);
+    if (!sbId) return;
+    return subscribeCompanyTable(sbId, 'activity_logs', () => void loadFromSupabase(sbId));
+  }, [company.supabaseId]);
 
   if (loading) return <LoadingRows count={6} />;
 

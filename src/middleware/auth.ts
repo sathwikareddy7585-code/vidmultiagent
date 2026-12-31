@@ -1,9 +1,8 @@
 import type { Request, Response, NextFunction } from 'express';
-import type { DecodedIdToken } from 'firebase-admin/auth';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import { HttpError, verifySupabaseAccessToken, type VerifiedUser } from '../../api/_lib/http.js';
 
 export interface AuthRequest extends Request {
-  user?: DecodedIdToken;
+  user?: VerifiedUser;
 }
 
 export const requireAuth = async (
@@ -24,10 +23,13 @@ export const requireAuth = async (
   }
 
   try {
-    req.user = await adminAuth.verifyIdToken(token);
+    req.user = await verifySupabaseAccessToken(token);
     next();
   } catch (error) {
-    console.error('Token verification failed:', error);
+    if (error instanceof HttpError) {
+      res.status(error.statusCode).json({ error: error.message, code: error.code });
+      return;
+    }
     res.status(401).json({ error: 'Invalid or expired authentication session' });
   }
 };

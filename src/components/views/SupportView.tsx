@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Sparkles } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
 import type { Company, SupportTicket } from '../../types.ts';
 import {
   FieldLabel,
@@ -27,12 +27,12 @@ export function SupportView({ company }: { company: Company }) {
   const [priority, setPriority] = useState('medium');
 
   const [error, setError] = useState<string | null>(null);
-  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
+  const sbCompanyId = company.supabaseId;
 
   const load = async () => {
     setLoading(true);
     setError(null);
-    if (fsCompanyId) {
+    if (sbCompanyId) {
       setTickets([]);
       setLoading(false);
       return;
@@ -41,7 +41,7 @@ export function SupportView({ company }: { company: Company }) {
       const { data: json } = await apiJsonRequest<{ tickets?: SupportTicket[] }>(`/api/companies/${company.id}/support`);
       setTickets(json.tickets ?? []);
     } catch (err) {
-      if (!shouldFallbackToFirestoreClient(err)) {
+      if (!shouldFallbackToSupabaseClient(err)) {
         setError(err instanceof Error ? err.message : 'Unable to load support tickets.');
       }
     } finally {
@@ -51,7 +51,7 @@ export function SupportView({ company }: { company: Company }) {
 
   useEffect(() => {
     void load();
-  }, [company.id, fsCompanyId]);
+  }, [company.id, sbCompanyId]);
 
   const handleDraft = async (id: number) => {
     setBusyId(id);
@@ -86,7 +86,7 @@ export function SupportView({ company }: { company: Company }) {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (fsCompanyId) {
+    if (sbCompanyId) {
       setError('Support ticket persistence requires the Express backend in this version.');
       return;
     }

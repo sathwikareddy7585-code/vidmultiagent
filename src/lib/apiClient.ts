@@ -1,4 +1,4 @@
-import { getAuthToken } from './firebase.ts';
+import { getAuthToken } from './supabase.ts';
 
 export class ApiClientError extends Error {
   readonly status: number;
@@ -9,7 +9,7 @@ export class ApiClientError extends Error {
   readonly isMissingEndpoint: boolean;
   readonly isAuthError: boolean;
   readonly isTimeout: boolean;
-  readonly isFirestoreClientMode: boolean;
+  readonly isSupabaseClientMode: boolean;
 
   constructor(options: {
     message: string;
@@ -21,7 +21,7 @@ export class ApiClientError extends Error {
     isMissingEndpoint?: boolean;
     isAuthError?: boolean;
     isTimeout?: boolean;
-    isFirestoreClientMode?: boolean;
+    isSupabaseClientMode?: boolean;
   }) {
     super(options.message);
     this.name = 'ApiClientError';
@@ -33,7 +33,7 @@ export class ApiClientError extends Error {
     this.isMissingEndpoint = Boolean(options.isMissingEndpoint);
     this.isAuthError = Boolean(options.isAuthError);
     this.isTimeout = Boolean(options.isTimeout);
-    this.isFirestoreClientMode = Boolean(options.isFirestoreClientMode);
+    this.isSupabaseClientMode = Boolean(options.isSupabaseClientMode);
   }
 }
 
@@ -88,7 +88,7 @@ export async function safeParseJsonResponse<T = Record<string, unknown>>(
       isMissingEndpoint: isMissing || isVercelNotFound,
       isAuthError: res.status === 401 || res.status === 403,
       message: isMissing || isVercelNotFound
-        ? `Backend API endpoint "${url}" is not deployed on this host (HTTP ${res.status}). Switching to direct Cloud Firestore persistence.`
+        ? `Backend API endpoint "${url}" is not deployed on this host (HTTP ${res.status}). Using direct Supabase persistence.`
         : `Server returned an unexpected non-JSON response for "${url}" (HTTP ${res.status}).`,
     });
   }
@@ -168,7 +168,7 @@ export async function apiJsonRequest<T = Record<string, unknown>>(
       typeof rec?.error === 'string' && rec.error.trim()
         ? rec.error.trim()
         : res.status === 401
-          ? 'Your session has expired. Please sign in again.'
+          ? 'Your session has expired. Refresh the page to restore your workspace session.'
           : res.status === 403
             ? 'You do not have permission to perform this action.'
             : res.status === 404
@@ -184,12 +184,17 @@ export async function apiJsonRequest<T = Record<string, unknown>>(
       status: res.status,
       code: errCode,
       requestId,
-      retryable: errCode === 'AI_NOT_CONFIGURED' || errCode === 'GEMINI_INVALID_KEY' || errCode === 'GEMINI_MODEL_NOT_FOUND'
-        ? false
-        : explicitRetryable,
+      retryable:
+        errCode === 'AI_NOT_CONFIGURED' ||
+        errCode === 'GEMINI_INVALID_KEY' ||
+        errCode === 'GEMINI_MODEL_NOT_FOUND' ||
+        errCode === 'SUPABASE_NOT_CONFIGURED'
+          ? false
+          : explicitRetryable,
       isAuthError: res.status === 401 || res.status === 403,
       isMissingEndpoint: res.status === 404 || errCode === 'API_ENDPOINT_MISSING',
-      isFirestoreClientMode: errCode === 'FIRESTORE_CLIENT_MODE' || rec?.persistenceMode === 'firestore-direct',
+      isSupabaseClientMode:
+        errCode === 'SUPABASE_CLIENT_MODE' || rec?.persistenceMode === 'supabase-direct',
       message: errMsg,
     });
   }
@@ -221,13 +226,14 @@ export async function apiJsonRequestWithRetry<T = Record<string, unknown>>(
         err.retryable &&
         !err.isAuthError &&
         !err.isMissingEndpoint &&
-        !err.isFirestoreClientMode &&
+        !err.isSupabaseClientMode &&
         err.status !== 400 &&
         err.status !== 422 &&
         err.code !== 'AI_NOT_CONFIGURED' &&
         err.code !== 'GEMINI_INVALID_KEY' &&
         err.code !== 'GEMINI_PERMISSION_DENIED' &&
-        err.code !== 'GEMINI_MODEL_NOT_FOUND';
+        err.code !== 'GEMINI_MODEL_NOT_FOUND' &&
+        err.code !== 'SUPABASE_NOT_CONFIGURED';
 
       if (!canRetry) {
         throw err;
@@ -240,9 +246,9 @@ export async function apiJsonRequestWithRetry<T = Record<string, unknown>>(
   throw lastErr;
 }
 
-export function shouldFallbackToFirestoreClient(error: unknown): boolean {
+export function shouldFallbackToSupabaseClient(error: unknown): boolean {
   if (!(error instanceof ApiClientError)) return false;
   if (error.isAuthError || error.status === 401 || error.status === 403) return false;
   if (error.status === 400 || error.status === 422) return false;
-  return error.isMissingEndpoint || error.isFirestoreClientMode || error.isNonJson;
+  return error.isMissingEndpoint || error.isSupabaseClientMode || error.isNonJson;
 }

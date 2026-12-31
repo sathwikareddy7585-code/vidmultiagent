@@ -18,32 +18,32 @@ import {
   apiJsonRequestWithRetry,
   isJsonContentType,
   safeParseJsonResponse,
-  shouldFallbackToFirestoreClient,
+  shouldFallbackToSupabaseClient,
 } from '../../lib/apiClient.ts';
 import { triggerZipDownload, type BrowserZipEntry } from '../../lib/browserZip.ts';
-import { auth, getAuthToken } from '../../lib/firebase.ts';
+import { ensureAnonymousSession, getAuthToken } from '../../lib/supabase.ts';
 import {
   appendAuditLog,
   appendExecutionLog,
   appendTestResult,
   createIdempotentWorkflow,
   createOrSyncCompanyOrganization,
-  createProject as fsCreateProject,
-  recordDecision as fsRecordDecision,
-  recordUsage as fsRecordUsage,
-  requestApproval as fsRequestApproval,
-  saveArtifact as fsSaveArtifact,
-  sendMessage as fsSendMessage,
+  createProject as sbCreateProject,
+  recordDecision as sbRecordDecision,
+  recordUsage as sbRecordUsage,
+  requestApproval as sbRequestApproval,
+  saveArtifact as sbSaveArtifact,
+  sendMessage as sbSendMessage,
   updateWorkflowCheckpoint,
   upsertIdempotentTask,
   upsertWorkflowStep,
-} from '../../lib/firestore/index.ts';
+} from '../../lib/supabase/index.ts';
 import type { Company } from '../../types.ts';
 import { FieldLabel, PrimaryButton, SecondaryButton, inputClassName } from '../ui.tsx';
 
 const MANDATORY_TEST_NAME = 'TaskFlow Pro Dashboard';
 const MANDATORY_TEST_INSTRUCTION =
-  'Build a professional Task Management Application with a responsive dashboard, Firebase database integration, task creation, task editing, task deletion, task filtering and completion tracking.';
+  'Build a professional Task Management Application with a responsive dashboard, Supabase PostgreSQL database integration with RLS, task creation, task editing, task deletion, task filtering and completion tracking.';
 
 interface CapEntry {
   key: string;
@@ -55,8 +55,7 @@ interface CapEntry {
 
 interface CapReport {
   modelName: string;
-  firebaseProjectId: string;
-  firestoreDatabaseId: string;
+  supabaseProjectRef: string;
   capabilities: CapEntry[];
   limitations: string[];
   lastProbe: { ran: boolean; ok: boolean; durationMs?: number; sample?: string; error?: string; checkedAt?: string };
@@ -141,13 +140,13 @@ export function Phase4CommandCenter({
   const [instruction, setInstruction] = useState(MANDATORY_TEST_INSTRUCTION);
   const [techStack, setTechStack] = useState<'react-node-sqlite' | 'react-fastapi-sqlite'>('react-node-sqlite');
   const [running, setRunning] = useState(false);
-  const [syncingFs, setSyncingFs] = useState(false);
+  const [syncingSb, setSyncingSb] = useState(false);
   const [activeRun, setActiveRun] = useState<Phase4Run | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
-  const [firestoreMode, setFirestoreMode] = useState(Boolean(fsCompanyId));
+  const sbCompanyId = company.supabaseId;
+  const [supabaseMode, setSupabaseMode] = useState(Boolean(sbCompanyId));
   const [generatedFiles, setGeneratedFiles] = useState<BrowserZipEntry[]>([]);
   const controlRef = useRef<'run' | 'pause' | 'cancel'>('run');
   const [resumeState, setResumeState] = useState<{
@@ -162,16 +161,14 @@ export function Phase4CommandCenter({
   const loadCapsFromServerless = async () => {
     try {
       const { data } = await apiJsonRequest<{
-        firebaseProjectId?: string;
-        firestoreDatabaseId?: string;
+        supabaseProjectRef?: string;
         aiModel?: string;
         capabilities?: Array<{ key: string; status: CapEntry['status']; details: string }>;
         limitations?: string[];
       }>('/api/capabilities', { timeoutMs: 12_000 });
       setCaps({
         modelName: data.aiModel || 'unknown',
-        firebaseProjectId: data.firebaseProjectId || '',
-        firestoreDatabaseId: data.firestoreDatabaseId || '',
+        supabaseProjectRef: data.supabaseProjectRef || '',
         capabilities: (data.capabilities ?? []).map((c) => ({
           key: c.key,
           label: c.key.replace(/_/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase()),
@@ -183,27 +180,27 @@ export function Phase4CommandCenter({
         lastProbe: { ran: false, ok: false },
       });
       setToolCount(6);
-      setFirestoreMode(true);
+      setSupabaseMode(true);
     } catch (capErr) {
-      // Fallback honestly to public /api/health
       try {
         const { data: h } = await apiJsonRequest<{
           aiConfigured?: boolean;
           aiModel?: string;
-          projectId?: string;
-          firestoreDatabaseId?: string;
+          supabaseConfigured?: boolean;
+          supabaseProjectRef?: string;
         }>('/api/health', { requireAuth: false, timeoutMs: 10_000 });
         setCaps({
           modelName: h.aiModel || 'unknown',
-          firebaseProjectId: h.projectId || '',
-          firestoreDatabaseId: h.firestoreDatabaseId || '',
+          supabaseProjectRef: h.supabaseProjectRef || '',
           capabilities: [
             {
-              key: 'firestore_db',
-              label: 'Cloud Firestore',
+              key: 'supabase_db',
+              label: 'Supabase PostgreSQL',
               category: 'database',
-              status: 'available',
-              details: `Client-side Firestore persistence (${h.firestoreDatabaseId || 'configured'}).`,
+              status: h.supabaseConfigured ? 'available' : 'unavailable',
+              details: h.supabaseConfigured
+                ? `Supabase PostgreSQL + RLS (${h.supabaseProjectRef || 'configured'}).`
+                : 'Supabase env vars are not configured on this host.',
             },
             {
               key: 'gemini_inference',
@@ -222,10 +219,10 @@ export function Phase4CommandCenter({
               details: 'Download generated artifacts directly in the browser.',
             },
           ],
-          limitations: ['Running in Cloud Firestore + Vercel Serverless mode.'],
+          limitations: ['Running in Supabase + Vercel Serverless mode.'],
           lastProbe: { ran: false, ok: false },
         });
-        setFirestoreMode(true);
+        setSupabaseMode(true);
       } catch {
         setError(capErr instanceof Error ? capErr.message : 'Unable to load execution capabilities.');
       }
@@ -234,7 +231,7 @@ export function Phase4CommandCenter({
 
   const loadCaps = async () => {
     setError(null);
-    if (fsCompanyId) {
+    if (sbCompanyId) {
       await loadCapsFromServerless();
       return;
     }
@@ -245,9 +242,9 @@ export function Phase4CommandCenter({
       ]);
       setCaps(cRes.data);
       setToolCount(tRes.data.count ?? 0);
-      setFirestoreMode(false);
+      setSupabaseMode(false);
     } catch (err) {
-      if (shouldFallbackToFirestoreClient(err)) {
+      if (shouldFallbackToSupabaseClient(err)) {
         await loadCapsFromServerless();
         return;
       }
@@ -257,14 +254,14 @@ export function Phase4CommandCenter({
 
   useEffect(() => {
     void loadCaps();
-  }, [company.id, fsCompanyId]);
+  }, [company.id, sbCompanyId]);
 
   const handleProbeAi = async () => {
     setProbing(true);
     setError(null);
     setNotice(null);
     try {
-      if (firestoreMode || fsCompanyId) {
+      if (supabaseMode || sbCompanyId) {
         const { data } = await apiJsonRequest<{ ok?: boolean; durationMs?: number; sample?: string; error?: string }>(
           '/api/ai/probe',
           { method: 'POST', timeoutMs: 25_000 },
@@ -293,14 +290,13 @@ export function Phase4CommandCenter({
     }
   };
 
-  const runServerlessFirestorePipeline = async (resume?: NonNullable<typeof resumeState>) => {
-    const targetFsId = fsCompanyId || `co_pg_${company.id}`;
-    if (!auth.currentUser) {
-      throw new Error('Please sign in with Google before starting a build.');
-    }
-    if (!auth.currentUser.emailVerified) {
-      throw new Error('Please verify your email address before persisting builds to Cloud Firestore.');
-    }
+  const runServerlessSupabasePipeline = async (resume?: NonNullable<typeof resumeState>) => {
+    const targetSbId = sbCompanyId || `co_pg_${company.id}`;
+    const session = await ensureAnonymousSession();
+    const actorDisplayName =
+      (typeof session.user.user_metadata?.display_name === 'string' && session.user.user_metadata.display_name) ||
+      session.user.email ||
+      'Founder';
 
     const steps: Array<{ key: string; title: string; agent: string; manager: string }> = [
       { key: 'ceo_plan', title: 'Executive Strategic Plan', agent: 'Elena Vance (CEO)', manager: 'Founder' },
@@ -318,7 +314,7 @@ export function Phase4CommandCenter({
 
     const prj = resume
       ? { id: resume.projectId, name: resume.projectName }
-      : await fsCreateProject(targetFsId, {
+      : await sbCreateProject(targetSbId, {
           name: projectName.trim(),
           description: instruction.trim(),
           techStack,
@@ -326,8 +322,9 @@ export function Phase4CommandCenter({
         });
 
     const workflowId = resume?.workflowId || `wf_p4_${Date.now()}`;
-    await createIdempotentWorkflow(targetFsId, prj.id, {
+    await createIdempotentWorkflow(targetSbId, prj.id, {
       id: workflowId,
+      mode: 'phase4',
       name: `Build: ${prj.name.slice(0, 80)}`,
       currentStage: steps.find((s) => !completedSet.has(s.key))?.key || 'ceo_plan',
     });
@@ -347,7 +344,7 @@ export function Phase4CommandCenter({
         reportingManager: s.manager,
         dependsOn: idx === 0 ? [] : [steps[idx - 1].key],
         state: completedSet.has(s.key) ? 'completed' : 'pending',
-        deliverableSummary: completedSet.has(s.key) ? 'Restored from saved Firestore checkpoint.' : '',
+        deliverableSummary: completedSet.has(s.key) ? 'Restored from saved Supabase checkpoint.' : '',
         evidence: completedSet.has(s.key) ? 'checkpointed' : '',
         attemptCount: completedSet.has(s.key) ? 1 : 0,
       })),
@@ -365,7 +362,7 @@ export function Phase4CommandCenter({
 
       if (controlRef.current !== 'run') {
         runState.status = controlRef.current === 'pause' ? 'paused' : 'cancelled';
-        await updateWorkflowCheckpoint(targetFsId, prj.id, workflowId, {
+        await updateWorkflowCheckpoint(targetSbId, prj.id, workflowId, {
           status: runState.status === 'paused' ? 'paused' : 'cancelled',
           currentStage: step.key,
           checkpoint: JSON.stringify({ completedKeys: Array.from(completedSet) }),
@@ -383,7 +380,7 @@ export function Phase4CommandCenter({
             : null,
         );
         setActiveRun({ ...runState, tasks: [...runState.tasks], actions: [...runState.actions] });
-        setNotice(`Pipeline ${runState.status} after ${runState.modelCallsUsed} step(s). Completed artifacts remain saved in Cloud Firestore.`);
+        setNotice(`Pipeline ${runState.status} after ${runState.modelCallsUsed} step(s). Completed artifacts remain saved in Supabase.`);
         return;
       }
 
@@ -391,13 +388,14 @@ export function Phase4CommandCenter({
       runState.tasks[i] = { ...runState.tasks[i], state: 'running', attemptCount: runState.tasks[i].attemptCount + 1 };
       setActiveRun({ ...runState, tasks: [...runState.tasks], actions: [...runState.actions] });
 
-      await updateWorkflowCheckpoint(targetFsId, prj.id, workflowId, {
+      await updateWorkflowCheckpoint(targetSbId, prj.id, workflowId, {
         status: 'running',
         currentStage: step.key,
         checkpoint: JSON.stringify({ completedKeys: Array.from(completedSet) }),
       });
-      await upsertWorkflowStep(targetFsId, prj.id, workflowId, {
+      await upsertWorkflowStep(targetSbId, prj.id, workflowId, {
         stepKey: step.key,
+        stepOrder: i + 1,
         assignedAgent: step.agent,
         status: 'running',
         attemptCount: runState.tasks[i].attemptCount,
@@ -436,7 +434,7 @@ export function Phase4CommandCenter({
           ...runState.tasks[i],
           state: 'completed',
           deliverableSummary: summary,
-          evidence: `${stepRes.data.durationMs}ms · checkpointed in Firestore`,
+          evidence: `${stepRes.data.durationMs}ms · checkpointed in Supabase`,
         };
         runState.actions.push({
           actionId: `${step.key}_${Date.now()}`,
@@ -448,7 +446,7 @@ export function Phase4CommandCenter({
           approvalRequired: Boolean(out.needsApproval),
         });
 
-        await upsertIdempotentTask(targetFsId, prj.id, `${workflowId}_${step.key}`, {
+        await upsertIdempotentTask(targetSbId, prj.id, `${workflowId}_${step.key}`, {
           title: step.title,
           description: summary,
           priority: 'high',
@@ -456,21 +454,24 @@ export function Phase4CommandCenter({
           resultOutput: summary,
           attemptCount: runState.tasks[i].attemptCount,
         });
-        await upsertWorkflowStep(targetFsId, prj.id, workflowId, {
+        await upsertWorkflowStep(targetSbId, prj.id, workflowId, {
           stepKey: step.key,
+          stepOrder: i + 1,
           assignedAgent: step.agent,
           status: 'completed',
           attemptCount: runState.tasks[i].attemptCount,
           checkpoint: summary.slice(0, 500),
+          outputJson: out,
+          durationMs: stepRes.data.durationMs,
         });
-        await appendExecutionLog(targetFsId, prj.id, {
+        await appendExecutionLog(targetSbId, prj.id, {
           stage: step.key,
           actorName: step.agent,
           level: 'info',
           message: summary,
           durationMs: stepRes.data.durationMs,
         });
-        await fsRecordUsage(targetFsId, {
+        await sbRecordUsage(targetSbId, {
           category: 'ai_call',
           model: stepRes.data.model,
           operation: step.key,
@@ -480,7 +481,7 @@ export function Phase4CommandCenter({
         if (typeof out.artifactPath === 'string' && typeof out.artifactContent === 'string') {
           const cleanPath = out.artifactPath.trim() || `${step.key}.md`;
           files.push({ path: cleanPath, content: out.artifactContent });
-          await fsSaveArtifact(targetFsId, prj.id, {
+          await sbSaveArtifact(targetSbId, prj.id, {
             id: `${workflowId}_${step.key}_art`,
             title: cleanPath,
             artifactType: cleanPath.endsWith('.md') ? 'document' : 'code',
@@ -497,7 +498,7 @@ export function Phase4CommandCenter({
               const fp = (f as { path: string }).path;
               const fc = (f as { content: string }).content;
               files.push({ path: fp, content: fc });
-              await fsSaveArtifact(targetFsId, prj.id, {
+              await sbSaveArtifact(targetSbId, prj.id, {
                 id: `${workflowId}_${step.key}_f${fIdx}`,
                 title: fp,
                 artifactType: 'code',
@@ -511,7 +512,7 @@ export function Phase4CommandCenter({
         }
 
         if (step.key === 'ceo_plan' && out.needsApproval) {
-          await fsRequestApproval(targetFsId, {
+          await sbRequestApproval(targetSbId, {
             requestedByType: 'agent',
             requestedByName: step.agent,
             category: 'product_release',
@@ -530,7 +531,7 @@ export function Phase4CommandCenter({
             securityFindings: findings.length,
             errors: passed ? [] : findings,
           };
-          await appendTestResult(targetFsId, prj.id, {
+          await appendTestResult(targetSbId, prj.id, {
             suiteName: 'QA & Security Review (AI Static Review)',
             runType: 'security_scan',
             status: passed ? 'passed' : 'failed',
@@ -541,7 +542,7 @@ export function Phase4CommandCenter({
         }
 
         if (step.key === 'ceo_report') {
-          await fsSendMessage(targetFsId, {
+          await sbSendMessage(targetSbId, {
             channel: 'executive',
             senderName: step.agent,
             receiverLabel: 'Founder',
@@ -549,7 +550,7 @@ export function Phase4CommandCenter({
             priority: 'high',
             content: summary,
           });
-          await fsRecordDecision(targetFsId, {
+          await sbRecordDecision(targetSbId, {
             title: `Completed AI build artifacts for ${prj.name}`,
             rationale: summary,
             decidedByName: step.agent,
@@ -566,14 +567,15 @@ export function Phase4CommandCenter({
         runState.status = 'failed';
         runState.errorMessage = msg;
         runState.tasks[i] = { ...runState.tasks[i], state: 'failed', evidence: msg };
-        await upsertWorkflowStep(targetFsId, prj.id, workflowId, {
+        await upsertWorkflowStep(targetSbId, prj.id, workflowId, {
           stepKey: step.key,
+          stepOrder: i + 1,
           assignedAgent: step.agent,
           status: 'failed',
           attemptCount: runState.tasks[i].attemptCount,
           errorMessage: msg.slice(0, 1500),
         });
-        await updateWorkflowCheckpoint(targetFsId, prj.id, workflowId, {
+        await updateWorkflowCheckpoint(targetSbId, prj.id, workflowId, {
           status: 'failed',
           currentStage: step.key,
           checkpoint: JSON.stringify({ completedKeys: Array.from(completedSet) }),
@@ -595,22 +597,22 @@ export function Phase4CommandCenter({
     runState.status = 'completed';
     runState.currentAgent = null;
     setResumeState(null);
-    await updateWorkflowCheckpoint(targetFsId, prj.id, workflowId, {
+    await updateWorkflowCheckpoint(targetSbId, prj.id, workflowId, {
       status: 'completed',
       currentStage: 'ceo_report',
       checkpoint: JSON.stringify({ completedKeys: Array.from(completedSet) }),
     });
-    await appendAuditLog(targetFsId, {
-      actorName: auth.currentUser.displayName || 'Founder',
+    await appendAuditLog(targetSbId, {
+      actorName: actorDisplayName,
       actorType: 'founder',
       action: 'phase4.serverless_run_completed',
       entityType: 'project',
       entityId: prj.id,
-      details: `Completed 6 real AI steps and saved ${files.length} artifacts directly to Cloud Firestore.`,
+      details: `Completed 6 real AI steps and saved ${files.length} artifacts directly to Supabase.`,
       level: 'info',
     });
     setActiveRun({ ...runState, tasks: [...runState.tasks], actions: [...runState.actions] });
-    setNotice(`Completed 6 real serverless AI steps and persisted ${files.length} artifact(s) in Cloud Firestore. Use "Download ZIP" to export locally.`);
+    setNotice(`Completed 6 real serverless AI steps and persisted ${files.length} artifact(s) in Supabase. Use "Download ZIP" to export locally.`);
   };
 
   const handleStartRun = async () => {
@@ -619,8 +621,8 @@ export function Phase4CommandCenter({
     setError(null);
     setNotice(null);
     try {
-      if (firestoreMode || fsCompanyId) {
-        await runServerlessFirestorePipeline();
+      if (supabaseMode || sbCompanyId) {
+        await runServerlessSupabasePipeline();
         return;
       }
       const { data: json } = await apiJsonRequest<{ run: Phase4Run }>(
@@ -641,9 +643,9 @@ export function Phase4CommandCenter({
         `Phase 4 workflow finished with status "${run.status}" (${run.modelCallsUsed} Gemini call(s), ${run.validationSummary.passedChecks} check(s) passed, ${run.validationSummary.failedChecks} failed, security: ${run.validationSummary.securityStatus}).`,
       );
     } catch (err) {
-      if (shouldFallbackToFirestoreClient(err) && !firestoreMode) {
-        setFirestoreMode(true);
-        setError('Full Express Phase 4 runner is unavailable on this host. Click "Start autonomous build" again to run the 6-step serverless AI + Firestore pipeline.');
+      if (shouldFallbackToSupabaseClient(err) && !supabaseMode) {
+        setSupabaseMode(true);
+        setError('Full Express Phase 4 runner is unavailable on this host. Click "Start autonomous build" again to run the 6-step serverless AI + Supabase pipeline.');
         return;
       }
       setError(err instanceof Error ? err.message : String(err));
@@ -654,7 +656,7 @@ export function Phase4CommandCenter({
 
   const handleControl = async (action: 'pause' | 'cancel') => {
     if (!activeRun) return;
-    if (firestoreMode || activeRun.devProjectId === 0) {
+    if (supabaseMode || activeRun.devProjectId === 0) {
       controlRef.current = action;
       setNotice(`Signaled "${action}" — pipeline will stop cleanly after the current step finishes.`);
       return;
@@ -704,27 +706,28 @@ export function Phase4CommandCenter({
     }
   };
 
-  const handleSyncToFirestore = async () => {
-    if (!activeRun || !auth.currentUser) {
-      setError('Sign in with Google and complete a run first to sync to Firestore.');
+  const handleSyncToSupabase = async () => {
+    if (!activeRun) {
+      setError('Complete a run first to sync to Supabase.');
       return;
     }
-    if (firestoreMode || activeRun.devProjectId === 0) {
-      setNotice('This serverless run already persisted all tasks, artifacts, logs, decisions, approvals, and usage directly into Cloud Firestore.');
+    if (supabaseMode || activeRun.devProjectId === 0) {
+      setNotice('This serverless run already persisted all tasks, artifacts, logs, decisions, approvals, and usage directly into Supabase.');
       return;
     }
-    setSyncingFs(true);
+    setSyncingSb(true);
     setError(null);
     setNotice(null);
     try {
+      const session = await ensureAnonymousSession();
       const { data: bJson } = await apiJsonRequest<{ bundle: Record<string, any> }>(
-        `/api/companies/${company.id}/phase4/runs/${activeRun.devProjectId}/firestore-bundle`,
+        `/api/companies/${company.id}/phase4/runs/${activeRun.devProjectId}/supabase-bundle`,
       );
       const b = bJson.bundle;
 
-      const fsCompanyId = `co_pg_${company.id}`;
+      const targetSbId = `co_pg_${company.id}`;
       await createOrSyncCompanyOrganization({
-        id: fsCompanyId,
+        id: targetSbId,
         name: company.name,
         industry: company.industry,
         description: company.description,
@@ -737,7 +740,7 @@ export function Phase4CommandCenter({
         workflowStatus: company.workflowStatus,
       });
 
-      const prj = await fsCreateProject(fsCompanyId, {
+      const prj = await sbCreateProject(targetSbId, {
         id: b.project.id,
         name: b.project.name,
         description: b.project.description,
@@ -746,15 +749,16 @@ export function Phase4CommandCenter({
       });
 
       for (const t of (b.tasks ?? []).slice(0, 6)) {
-        await upsertIdempotentTask(fsCompanyId, prj.id, `sync_${t.id ?? t.title.slice(0, 24).replace(/\W+/g, '_')}`, {
+        await upsertIdempotentTask(targetSbId, prj.id, `sync_${t.id ?? t.title.slice(0, 24).replace(/\W+/g, '_')}`, {
           title: t.title,
           description: t.description,
           priority: t.priority || 'high',
           status: 'pending',
+          attemptCount: 0,
         });
       }
       for (const a of (b.artifacts ?? []).slice(0, 12)) {
-        await fsSaveArtifact(fsCompanyId, prj.id, {
+        await sbSaveArtifact(targetSbId, prj.id, {
           title: a.relPath,
           artifactType: a.relPath.endsWith('.md') ? 'document' : 'code',
           path: a.relPath,
@@ -764,7 +768,7 @@ export function Phase4CommandCenter({
         });
       }
       for (const tr of (b.testResults ?? []).slice(0, 5)) {
-        await appendTestResult(fsCompanyId, prj.id, {
+        await appendTestResult(targetSbId, prj.id, {
           suiteName: tr.suiteName,
           runType: tr.runType,
           status: tr.status,
@@ -774,16 +778,16 @@ export function Phase4CommandCenter({
         });
       }
       for (const el of (b.executionLogs ?? []).slice(0, 8)) {
-        await appendExecutionLog(fsCompanyId, prj.id, el);
+        await appendExecutionLog(targetSbId, prj.id, el);
       }
       for (const m of (b.messages ?? []).slice(0, 6)) {
-        await fsSendMessage(fsCompanyId, m);
+        await sbSendMessage(targetSbId, m);
       }
       for (const d of (b.decisions ?? []).slice(0, 3)) {
-        await fsRecordDecision(fsCompanyId, d);
+        await sbRecordDecision(targetSbId, d);
       }
       for (const ap of (b.approvals ?? []).slice(0, 2)) {
-        await fsRequestApproval(fsCompanyId, {
+        await sbRequestApproval(targetSbId, {
           requestedByType: 'agent',
           requestedByName: ap.requestedByName,
           category: ap.category,
@@ -792,7 +796,7 @@ export function Phase4CommandCenter({
         });
       }
       for (const u of (b.usage ?? []).slice(0, 6)) {
-        await fsRecordUsage(fsCompanyId, {
+        await sbRecordUsage(targetSbId, {
           category: 'ai_call',
           model: u.model,
           operation: u.operation,
@@ -801,21 +805,23 @@ export function Phase4CommandCenter({
           status: u.status,
         });
       }
-      await appendAuditLog(fsCompanyId, {
-        actorName: auth.currentUser.displayName || 'Founder',
+      await appendAuditLog(targetSbId, {
+        actorName:
+          (typeof session.user.user_metadata?.display_name === 'string' && session.user.user_metadata.display_name) ||
+          'Founder',
         actorType: 'founder',
-        action: 'phase4.synced_to_firestore',
+        action: 'phase4.synced_to_supabase',
         entityType: 'project',
         entityId: prj.id,
         details: `Synced ${(b.artifacts ?? []).length} artifacts, ${(b.testResults ?? []).length} validation results, and real agent messages.`,
         level: 'info',
       });
 
-      setNotice(`Synced real Phase 4 project "${prj.name}", artifacts, logs, tests, decisions, and approvals into Cloud Firestore.`);
+      setNotice(`Synced real Phase 4 project "${prj.name}", artifacts, logs, tests, decisions, and approvals into Supabase.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSyncingFs(false);
+      setSyncingSb(false);
     }
   };
 
@@ -884,7 +890,7 @@ export function Phase4CommandCenter({
               value={techStack}
               onChange={(e) => setTechStack(e.target.value as 'react-node-sqlite' | 'react-fastapi-sqlite')}
             >
-              <option value="react-node-sqlite">React + Node 22 + Firebase/Store (Native tests)</option>
+              <option value="react-node-sqlite">React + Node 22 + Supabase/Store (Native tests)</option>
               <option value="react-fastapi-sqlite">React + FastAPI + SQLite (Local ZIP deploy)</option>
             </select>
           </div>
@@ -914,7 +920,7 @@ export function Phase4CommandCenter({
               </>
             )}
             {resumeState && !running && (
-              <SecondaryButton onClick={() => void runServerlessFirestorePipeline(resumeState).catch((err) => setError(err instanceof Error ? err.message : String(err)))}>
+              <SecondaryButton onClick={() => void runServerlessSupabasePipeline(resumeState).catch((err) => setError(err instanceof Error ? err.message : String(err)))}>
                 <RefreshCw className="w-3.5 h-3.5" /> Resume checkpoint
               </SecondaryButton>
             )}
@@ -949,10 +955,10 @@ export function Phase4CommandCenter({
               <SecondaryButton onClick={() => void handleDownloadExport()}>
                 <Download className="w-3.5 h-3.5" /> Download ZIP
               </SecondaryButton>
-              {!firestoreMode && activeRun.devProjectId > 0 && (
-                <PrimaryButton onClick={() => void handleSyncToFirestore()} disabled={syncingFs}>
+              {!supabaseMode && activeRun.devProjectId > 0 && (
+                <PrimaryButton onClick={() => void handleSyncToSupabase()} disabled={syncingSb}>
                   <Database className="w-3.5 h-3.5" />
-                  {syncingFs ? 'Syncing…' : 'Sync Run to Firestore'}
+                  {syncingSb ? 'Syncing…' : 'Sync Run to Supabase'}
                 </PrimaryButton>
               )}
             </div>

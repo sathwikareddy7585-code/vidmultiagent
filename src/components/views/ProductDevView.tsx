@@ -1,9 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { collection, getDocs, limit, query } from 'firebase/firestore';
 import { Code2, Cpu, Play, Plus, Sparkles } from 'lucide-react';
-import { apiJsonRequest, shouldFallbackToFirestoreClient } from '../../lib/apiClient.ts';
-import { db } from '../../lib/firebase.ts';
-import { createProject, listProjects, stableNumericId, type FsArtifact, type FsProject } from '../../lib/firestore/index.ts';
+import { apiJsonRequest, shouldFallbackToSupabaseClient } from '../../lib/apiClient.ts';
+import {
+  createProject,
+  listArtifacts,
+  listProjects,
+  stableNumericId,
+  type SbProject,
+} from '../../lib/supabase/index.ts';
 import type { Artifact, Company, DevProject, ExecutionCapabilities } from '../../types.ts';
 import { Phase4CommandCenter } from '../dev/Phase4CommandCenter.tsx';
 import { WorkspacePanel } from '../dev/WorkspacePanel.tsx';
@@ -43,10 +47,10 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
   const [artifactError, setArtifactError] = useState<string | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
 
-  const fsCompanyId = (company as Company & { firestoreId?: string }).firestoreId;
-  const [firestoreMode, setFirestoreMode] = useState(Boolean(fsCompanyId));
+  const sbCompanyId = company.supabaseId;
+  const [supabaseMode, setSupabaseMode] = useState(Boolean(sbCompanyId));
 
-  const mapFsProjectToDev = (p: FsProject): DevProject => ({
+  const mapSbProjectToDev = (p: SbProject): DevProject => ({
     id: stableNumericId(p.id),
     companyId: company.id,
     name: p.name,
@@ -54,7 +58,7 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
     idea: p.description || '',
     requirementsOverride: null,
     techStack: (p.techStack?.includes('fastapi') ? 'react-fastapi-sqlite' : 'react-node-sqlite') as DevProject['techStack'],
-    workspaceRelPath: `firestore://projects/${p.id}`,
+    workspaceRelPath: `supabase://projects/${p.id}`,
     status: (p.status === 'planned' ? 'queued' : p.status === 'active' ? 'running' : p.status) as DevProject['status'],
     currentStage: p.currentStage || 'initialized',
     executionMode: 'browser_export',
@@ -68,13 +72,13 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
     totalOutputChars: 0,
     estimatedCostUsd: '0',
     errorMessage: null,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    createdAt: p.createdAt || new Date().toISOString(),
+    updatedAt: p.updatedAt || new Date().toISOString(),
   });
 
-  const loadDevProjectsFromFirestore = async (targetFsId: string) => {
-    const items = await listProjects(targetFsId, 50);
-    setDevProjects(items.map(mapFsProjectToDev));
+  const loadDevProjectsFromSupabase = async (targetSbId: string) => {
+    const items = await listProjects(targetSbId, 50);
+    setDevProjects(items.map(mapSbProjectToDev));
     setCapabilities({
       nodeVersion: null,
       npmAvailable: false,
@@ -88,18 +92,18 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
       externalWorkerConfigured: false,
       activeMode: 'unavailable',
       limitations: [
-        'Running in Cloud Firestore + Vercel Serverless mode. Nested Docker/FastAPI sandbox workspaces are unavailable here; use Phase 4 Execution Engine for real AI artifacts & browser ZIP export.',
+        'Running in Supabase + Vercel Serverless mode. Nested Docker/FastAPI sandbox workspaces are unavailable here; use Phase 4 Execution Engine for real AI artifacts & browser ZIP export.',
       ],
     });
-    setFirestoreMode(true);
+    setSupabaseMode(true);
   };
 
   const loadDevProjects = async () => {
     setLoadingDev(true);
     setDevError(null);
     try {
-      if (fsCompanyId) {
-        await loadDevProjectsFromFirestore(fsCompanyId);
+      if (sbCompanyId) {
+        await loadDevProjectsFromSupabase(sbCompanyId);
         return;
       }
       const { data: json } = await apiJsonRequest<{
@@ -108,14 +112,14 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
       }>(`/api/companies/${company.id}/dev-projects`);
       setDevProjects(json.devProjects ?? []);
       setCapabilities(json.capabilities ?? null);
-      setFirestoreMode(false);
+      setSupabaseMode(false);
     } catch (err) {
-      if (shouldFallbackToFirestoreClient(err) && fsCompanyId) {
+      if (shouldFallbackToSupabaseClient(err) && sbCompanyId) {
         try {
-          await loadDevProjectsFromFirestore(fsCompanyId);
+          await loadDevProjectsFromSupabase(sbCompanyId);
           return;
-        } catch (fsErr) {
-          setDevError(fsErr instanceof Error ? fsErr.message : 'Unable to load Firestore projects.');
+        } catch (sbErr) {
+          setDevError(sbErr instanceof Error ? sbErr.message : 'Unable to load Supabase projects.');
           return;
         }
       }
@@ -129,34 +133,28 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
     setLoadingArtifacts(true);
     setArtifactError(null);
     try {
-      if (fsCompanyId || firestoreMode) {
-        const targetId = fsCompanyId;
+      if (sbCompanyId || supabaseMode) {
+        const targetId = sbCompanyId;
         if (!targetId) {
           setArtifacts([]);
           return;
         }
-        const projects = await listProjects(targetId, 5);
-        const loaded: Artifact[] = [];
-        for (const p of projects) {
-          const snap = await getDocs(query(collection(db, 'companies', targetId, 'projects', p.id, 'artifacts'), limit(15)));
-          for (const d of snap.docs) {
-            const a = d.data() as FsArtifact;
-            loaded.push({
-              id: stableNumericId(a.id),
-              companyId: company.id,
-              projectId: stableNumericId(p.id),
-              title: a.title || a.path || a.id,
-              artifactType: a.artifactType,
-              content: a.contentPreview || '',
-              language: null,
-              createdByName: a.createdByName || 'AutoCompany',
-              reviewStatus: 'pending',
-              isExecuted: false,
-              createdAt: new Date().toISOString(),
-            });
-          }
-        }
-        setArtifacts(loaded);
+        const items = await listArtifacts(targetId, 60);
+        setArtifacts(
+          items.map((a) => ({
+            id: stableNumericId(a.id),
+            companyId: company.id,
+            projectId: stableNumericId(a.projectId),
+            title: a.title || a.path || a.id,
+            artifactType: a.artifactType,
+            content: a.contentPreview || '',
+            language: null,
+            createdByName: a.createdByName || 'AutoCompany',
+            reviewStatus: 'pending',
+            isExecuted: false,
+            createdAt: a.createdAt || new Date().toISOString(),
+          })),
+        );
         return;
       }
       const { data: json } = await apiJsonRequest<{ artifacts?: Artifact[] }>(`/api/companies/${company.id}/artifacts`);
@@ -170,11 +168,11 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
 
   useEffect(() => {
     void loadDevProjects();
-  }, [company.id, fsCompanyId, refreshKey]);
+  }, [company.id, sbCompanyId, refreshKey]);
 
   useEffect(() => {
     if (section === 'artifacts') void loadArtifacts();
-  }, [company.id, fsCompanyId, section]);
+  }, [company.id, sbCompanyId, section]);
 
   const handleCreateDevProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -182,11 +180,11 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
     setCreating(true);
     setDevError(null);
     try {
-      if (fsCompanyId || firestoreMode) {
-        if (!fsCompanyId) {
-          throw new Error('Sync your company to Cloud Firestore in Readiness settings before creating projects.');
+      if (sbCompanyId || supabaseMode) {
+        if (!sbCompanyId) {
+          throw new Error('Sync your company to Supabase in Infrastructure settings before creating projects.');
         }
-        await createProject(fsCompanyId, {
+        await createProject(sbCompanyId, {
           name: projName.trim(),
           description: projIdea.trim(),
           techStack,
@@ -194,7 +192,7 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
         });
         setProjName('');
         setProjIdea('');
-        await loadDevProjectsFromFirestore(fsCompanyId);
+        await loadDevProjectsFromSupabase(sbCompanyId);
         return;
       }
       const { data: json } = await apiJsonRequest<{ devProject?: { id?: number } }>(
@@ -215,9 +213,9 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
       await loadDevProjects();
       if (json.devProject?.id) setSelectedDevProjectId(json.devProject.id);
     } catch (err) {
-      if (shouldFallbackToFirestoreClient(err) && fsCompanyId) {
+      if (shouldFallbackToSupabaseClient(err) && sbCompanyId) {
         try {
-          await createProject(fsCompanyId, {
+          await createProject(sbCompanyId, {
             name: projName.trim(),
             description: projIdea.trim(),
             techStack,
@@ -225,10 +223,10 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
           });
           setProjName('');
           setProjIdea('');
-          await loadDevProjectsFromFirestore(fsCompanyId);
+          await loadDevProjectsFromSupabase(sbCompanyId);
           return;
-        } catch (fsErr) {
-          setDevError(fsErr instanceof Error ? fsErr.message : 'Unable to create Firestore project.');
+        } catch (sbErr) {
+          setDevError(sbErr instanceof Error ? sbErr.message : 'Unable to create Supabase project.');
           return;
         }
       }
@@ -241,8 +239,8 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
   const handleRunPipeline = async (e: React.FormEvent) => {
     e.preventDefault();
     if (brief.trim().length < 10) return;
-    if (fsCompanyId || firestoreMode) {
-      setArtifactError('Legacy Express artifact pipeline is not available in serverless mode. Switch to the "Phase 4 Execution Engine" tab to run real serverless AI steps and save artifacts to Cloud Firestore.');
+    if (sbCompanyId || supabaseMode) {
+      setArtifactError('Legacy Express artifact pipeline is not available in serverless mode. Switch to the "Phase 4 Execution Engine" tab to run real serverless AI steps and save artifacts to Supabase.');
       return;
     }
     setRunningPipeline(true);
@@ -470,7 +468,7 @@ export function ProductDevView({ company, refreshKey = 0 }: { company: Company; 
                           <button
                             type="button"
                             onClick={() => {
-                              if (firestoreMode) {
+                              if (supabaseMode) {
                                 setSection('phase4');
                               } else {
                                 setSelectedDevProjectId(p.id);
