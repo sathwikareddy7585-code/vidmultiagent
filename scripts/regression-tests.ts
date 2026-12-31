@@ -165,6 +165,16 @@ async function run() {
       assert.ok(issues?.some((i) => i.code === 'MALFORMED_URL'));
       assert.ok(issues?.some((i) => i.code === 'SECRET_KEY_BLOCKED'));
 
+      // 2b. Swapped publishable key pasted into VITE_SUPABASE_URL
+      process.env['VITE_SUPABASE_URL'] = 'sb_publishable_swapped_test_value_123456';
+      process.env['VITE_SUPABASE_PUBLISHABLE_KEY'] = 'sb_publishable_valid_test_key_1234567890';
+      const swappedRes = createMockRes();
+      await routeApiRequest(createMockReq({ method: 'GET', url: '/api/config/supabase' }), swappedRes);
+      assert.equal(swappedRes.jsonBody?.configured, false);
+      assert.equal(swappedRes.rawBody.includes('sb_publishable_swapped_test_value'), false);
+      const swapIssues = swappedRes.jsonBody?.issues as Array<{ field: string; code: string; message: string }> | undefined;
+      assert.ok(swapIssues?.some((i) => i.field === 'url' && i.code === 'MALFORMED_URL' && i.message.includes('API key instead of a Project URL')));
+
       // 3. Valid public URL + publishable key (and secrets still never included)
       process.env['VITE_SUPABASE_URL'] = 'https://demoabc.supabase.co/rest/v1/';
       process.env['VITE_SUPABASE_PUBLISHABLE_KEY'] = 'sb_publishable_valid_test_key_1234567890';

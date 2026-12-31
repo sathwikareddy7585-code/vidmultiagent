@@ -125,11 +125,22 @@ export function validateSupabaseConfigValues(
       envVar: 'VITE_SUPABASE_URL',
       message: 'VITE_SUPABASE_URL still contains a placeholder example value instead of your real Supabase Project URL.',
     });
+  } else if (rawUrl.startsWith('sb_publishable_') || rawUrl.startsWith('sb_secret_') || rawUrl.startsWith('eyJ')) {
+    issues.push({
+      field: 'url',
+      code: 'MALFORMED_URL',
+      envVar: 'VITE_SUPABASE_URL',
+      message:
+        'VITE_SUPABASE_URL contains a Supabase API key instead of a Project URL. Move the sb_publishable_... key to VITE_SUPABASE_PUBLISHABLE_KEY and set VITE_SUPABASE_URL to https://<your-project-ref>.supabase.co (keep any sb_secret_... key server-side only).',
+    });
   } else {
     try {
       const parsed = new URL(rawUrl);
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
         throw new Error('Invalid protocol');
+      }
+      if (!parsed.hostname || (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost')) {
+        throw new Error('Invalid hostname');
       }
       if (parsed.hostname === 'supabase.com' && parsed.pathname.includes('/dashboard')) {
         issues.push({
@@ -148,7 +159,7 @@ export function validateSupabaseConfigValues(
         field: 'url',
         code: 'MALFORMED_URL',
         envVar: 'VITE_SUPABASE_URL',
-        message: `VITE_SUPABASE_URL ("${rawUrl.slice(0, 60)}") is malformed. Expected https://<project-ref>.supabase.co`,
+        message: 'VITE_SUPABASE_URL is malformed. Expected format: https://<project-ref>.supabase.co',
       });
     }
   }
